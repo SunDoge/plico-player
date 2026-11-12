@@ -1,0 +1,20 @@
+[package]
+name = "plico-player"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "A small open-source libmpv player built with Plico"
+repository = "https://github.com/SunDoge/plico-player"
+publish = false
+
+[dependencies]
+plico = { git = "https://github.com/SunDoge/plico.git", rev = "fd91f6444e430880ca861a28f41655e0f6d3713f" }
+plico-desktop = { git = "https://github.com/SunDoge/plico.git", rev = "fd91f6444e430880ca861a28f41655e0f6d3713f", default-features = false, features = ["wgpu"] }
+plico-video = { git = "https://github.com/SunDoge/plico.git", rev = "fd91f6444e430880ca861a28f41655e0f6d3713f", features = ["mpv-wgpu-gl"] }
+rfd = "0.17"
+snafu = "0.8"
+usage-rs = "7"
+
+[profile.release]
+lto = "thin"
+strip = true
