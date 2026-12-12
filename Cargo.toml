@@ -8,7 +8,6 @@ repository = "https://github.com/SunDoge/plico-player"
 publish = false
 
 [dependencies]
-ffcine-libplacebo-sys = { version = "0.4", features = ["libav"] }
 plico = { git = "https://github.com/SunDoge/plico.git", rev = "6b848706843d26ad75beb13b5a24011d49e3d374" }
 plico-desktop = { git = "https://github.com/SunDoge/plico.git", rev = "6b848706843d26ad75beb13b5a24011d49e3d374" }
 plico-platform = { git = "https://github.com/SunDoge/plico.git", rev = "6b848706843d26ad75beb13b5a24011d49e3d374" }

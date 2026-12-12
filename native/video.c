@@ -6,6 +6,12 @@
 
 #include "video.h"
 
+_Static_assert(PL_API_VER == PLAYER_PL_API_VER,
+               "libplacebo ABI mismatch, run cargo xtask bindings");
+// Emit the header-only FFmpeg mapping functions once for Rust.
+#define PL_LIBAV_IMPLEMENTATION 1
+#include <libplacebo/utils/libav.h>
+
 struct video_frame {
     int64_t pts;
     int64_t end;

@@ -1,0 +1,9 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
+pkg-config = "0.3"

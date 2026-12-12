@@ -1,11 +1,14 @@
-//! Decode frames are mapped and rendered through ffcine's libplacebo bindings.
+//! Decode frames are mapped and rendered with the player's libplacebo bindings.
 
 use std::{ffi::c_void, mem::MaybeUninit};
 
-use ffcine_libplacebo_sys::{
-    libav::{pl_avframe_params, pl_map_avframe_ex, pl_unmap_avframe},
-    pl_color_repr_rgb, pl_color_space_srgb, pl_frame, pl_gpu, pl_plane, pl_render_default_params,
-    pl_render_image, pl_renderer, pl_tex,
+#[allow(dead_code, non_camel_case_types, non_upper_case_globals, clippy::all)]
+#[rustfmt::skip]
+mod sys;
+
+use sys::{
+    pl_avframe_params, pl_color_repr_rgb, pl_color_space_srgb, pl_frame, pl_gpu, pl_map_avframe_ex,
+    pl_plane, pl_render_default_params, pl_render_image, pl_renderer, pl_tex, pl_unmap_avframe,
 };
 
 #[cfg(target_os = "linux")]
@@ -27,7 +30,7 @@ unsafe extern "C" fn plico_player_draw_frame(
     direct: bool,
 ) -> bool {
     let mut source = MaybeUninit::<pl_frame>::uninit();
-    // SAFETY: FFmpeg and the ffcine helper were built against the same libav ABI.
+    // SAFETY: The frame mapper and decoder share the same FFmpeg headers and ABI.
     unsafe {
         if !pl_map_avframe_ex(
             gpu,

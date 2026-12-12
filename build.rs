@@ -1,5 +1,13 @@
+#[allow(dead_code, non_camel_case_types, non_upper_case_globals, clippy::all)]
+#[rustfmt::skip]
+#[path = "src/placebo/sys.rs"]
+mod sys;
+
 fn main() {
     let mut build = cc::Build::new();
+    // Rust allocates pl_frame and C writes into it. Check the header ABI at compile time.
+    println!("cargo:rerun-if-changed=src/placebo/sys.rs");
+    build.define("PLAYER_PL_API_VER", sys::PL_API_VER.to_string().as_str());
     for package in [
         // Put the chosen libplacebo search path before system libraries.
         "libplacebo",

@@ -7,7 +7,7 @@ use super::{device, surface::SharedVideo};
 
 #[test]
 #[ignore = "needs Vulkan H.264 hardware and the alternating H.264 fixture from the Vulkan probe"]
-fn ffcine_maps_hardware_frames_into_the_actual_plico_scene() {
+fn libplacebo_maps_hardware_frames_into_the_actual_plico_scene() {
     let path = std::env::var_os("PLICO_TEST_VIDEO")
         .expect("set PLICO_TEST_VIDEO to the alternating fixture");
     let path = CString::new(path.as_encoded_bytes()).unwrap();

@@ -1,15 +1,15 @@
 # Plico Player
 
 A desktop player for local video files. FFmpeg demuxes and decodes video and
-audio. The player uses [ffcine-libplacebo-sys](https://github.com/talaagent/ffcine/tree/master/crates/libplacebo-sys)
-with its libav feature to map decoded frames and render them with libplacebo.
+audio. The player maps decoded frames and renders them through local
+libplacebo bindings.
 Plico displays the frames and SDL2 sends decoded audio to the system output. Playback follows
 timestamps from the media, with the audio queue driving the clock when active.
 
 ## Run
 
-Install a C compiler, libclang (for bindgen), pkg-config, FFmpeg development libraries for
-`libavformat`, `libavcodec`, `libavutil`, and `libswresample`, plus libplacebo **7.365 or newer**, SDL2 and Vulkan development packages, and
+Install a C compiler, pkg-config, FFmpeg development libraries for
+`libavformat`, `libavcodec`, `libavutil`, and `libswresample`, plus libplacebo **7.387.x**, SDL2 and Vulkan development packages, and
 a Vulkan driver. Tested on Linux with FFmpeg 7.1.6, libplacebo 7.387.0, and
 SDL2 2.32.4. For a non-system libplacebo installation, point
 `PKG_CONFIG_PATH` to its pkg-config directory and include its shared
@@ -57,12 +57,28 @@ ffmpeg -hide_banner -loglevel error \
   -colorspace smpte170m -color_range tv -y /tmp/plico-player-test.mp4
 
 ANV_VIDEO_DECODE=1 PLICO_TEST_GPU=Intel PLICO_TEST_VIDEO=/tmp/plico-player-test.mp4 \
-  cargo test --locked ffcine_maps_hardware_frames_into_the_actual_plico_scene \
+  cargo test --locked libplacebo_maps_hardware_frames_into_the_actual_plico_scene \
   -- --ignored --nocapture
 ```
 
 The test checks the displayed output pixels, seek-back and that Plico's
 image upload count stays unchanged.
+
+## Updating the libplacebo bindings
+
+Normal builds use the checked-in `src/placebo/sys.rs`. Only regeneration
+requires libclang and rustfmt. The generator has a separate Cargo lockfile
+and reads the headers selected by pkg-config. The native build rejects a
+different `PL_API_VER` because Rust allocates the frame passed to C.
+
+When upgrading libplacebo, update the CI version and regenerate on Linux
+x86-64 with the matching development headers. Review and commit the diff
+after running the hardware test above.
+
+```sh
+cargo xtask bindings
+cargo test --locked
+```
 
 ## Plico development revisions
 
