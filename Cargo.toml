@@ -3,17 +3,30 @@ name = "plico-player"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "A small open-source libmpv player built with Plico"
+description = "A desktop video player built with Plico, FFmpeg and libplacebo"
 repository = "https://github.com/SunDoge/plico-player"
 publish = false
 
 [dependencies]
-plico = { git = "https://github.com/SunDoge/plico.git", rev = "fd91f6444e430880ca861a28f41655e0f6d3713f" }
-plico-desktop = { git = "https://github.com/SunDoge/plico.git", rev = "fd91f6444e430880ca861a28f41655e0f6d3713f", default-features = false, features = ["wgpu"] }
-plico-video = { git = "https://github.com/SunDoge/plico.git", rev = "fd91f6444e430880ca861a28f41655e0f6d3713f", features = ["mpv-wgpu-gl"] }
-rfd = "0.17"
-snafu = "0.8"
-usage-rs = "7"
+ffcine-libplacebo-sys = { version = "0.4", features = ["libav"] }
+plico = { git = "https://github.com/SunDoge/plico.git", rev = "6b848706843d26ad75beb13b5a24011d49e3d374" }
+plico-desktop = { git = "https://github.com/SunDoge/plico.git", rev = "6b848706843d26ad75beb13b5a24011d49e3d374" }
+plico-platform = { git = "https://github.com/SunDoge/plico.git", rev = "6b848706843d26ad75beb13b5a24011d49e3d374" }
+plico-renderer = { git = "https://github.com/SunDoge/plico.git", rev = "6b848706843d26ad75beb13b5a24011d49e3d374" }
+plico-tree = { git = "https://github.com/SunDoge/plico.git", rev = "6b848706843d26ad75beb13b5a24011d49e3d374" }
+snafu = "0.9.2"
+usage-rs = "7.0.0"
+url = "2.5.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = "0.38"
+plico-wgpu = { git = "https://github.com/SunDoge/plico.git", rev = "6b848706843d26ad75beb13b5a24011d49e3d374" }
+pollster = "1"
+wgpu = "=31.0.1"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
 
 [profile.release]
 lto = "thin"

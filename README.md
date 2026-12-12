@@ -1,53 +1,85 @@
 # Plico Player
 
-A small open-source desktop media player built with [Plico](https://github.com/SunDoge/plico) and libmpv.
+A desktop player for local video files. FFmpeg demuxes and decodes video and
+audio. The player uses [ffcine-libplacebo-sys](https://github.com/talaagent/ffcine/tree/master/crates/libplacebo-sys)
+with its libav feature to map decoded frames and render them with libplacebo.
+Plico displays the frames and SDL2 sends decoded audio to the system output. Playback follows
+timestamps from the media, with the audio queue driving the clock when active.
 
-The first version intentionally stays small: local files and URLs, open-file dialog, play/pause,
-seeking, volume/mute, fullscreen, loading/error states, and keyboard controls.
+## Run
 
-## Requirements
-
-Install libmpv and its development files before building:
-
-- Debian/Ubuntu: `sudo apt install libmpv-dev`
-- Fedora: `sudo dnf install mpv-libs-devel`
-- macOS with Homebrew: `brew install mpv`
-
-Then run:
+Install a C compiler, libclang (for bindgen), pkg-config, FFmpeg development libraries for
+`libavformat`, `libavcodec`, `libavutil`, and `libswresample`, plus libplacebo **7.365 or newer**, SDL2 and Vulkan development packages, and
+a Vulkan driver. Tested on Linux with FFmpeg 7.1.6, libplacebo 7.387.0, and
+SDL2 2.32.4. For a non-system libplacebo installation, point
+`PKG_CONFIG_PATH` to its pkg-config directory and include its shared
+library directory in the runtime loader search path.
 
 ```sh
-cargo run --release -- /path/to/video.mp4
-# or
-cargo run --release -- https://example.test/video.mp4
+cargo run --locked
+cargo run --locked -- "/path/to/video.mp4"
 ```
 
-The app selects wgpu's GL backend automatically because that is the backend
-shared with libmpv. An explicit `WGPU_BACKEND` environment value is respected.
+Use **Open…**, or drop a local file on the window. Playback starts when the
+file is ready. The timeline seeks on release while dragging. At the end of
+a video, **Play** starts it again from the beginning.
 
-Keyboard controls:
+| Key | Action |
+| --- | --- |
+| Ctrl+O (Cmd+O on macOS) | Open a file |
+| Space | Play / pause |
+| Left / Right | Seek five seconds |
+| M | Mute / unmute |
 
-- `Space`: play/pause
-- `Left` / `Right`: seek 5 seconds
-- `M`: mute/unmute
-- `F`: fullscreen
-- `Ctrl+O` / `Command+O`: open media
+When the timeline has keyboard focus, its arrow keys adjust the slider
+directly.
 
-## Architecture and current limits
+## Vulkan hardware playback
 
-The app owns libmpv through Plico's `plico-video` surface. Plico provides the immediate UI,
-window host, and wgpu renderer. This repository does not bundle libmpv or FFmpeg binaries.
+On Linux, the player opens a Vulkan device with an H.264 decode queue when
+the window adapter exposes it. FFmpeg, libplacebo and wgpu share that device.
+FFmpeg's Vulkan planes are mapped in place. libplacebo converts the frame into
+a wgpu texture, and Plico draws that texture into the window. Timeline
+semaphores synchronize both handoffs. Other codecs and incompatible adapters
+use the software decoder and RGBA upload path.
 
-On Linux the player uses libmpv's OpenGL render API with a texture owned by Plico's wgpu
-renderer. Video frames stay on the GPU on the normal path. The status bar reports mpv's active
-hardware decoder (`vaapi`, `vaapi-copy`, and so on) when one is available. HDR, playlists, and
-native packaging remain future work.
+Some Intel Mesa versions need `ANV_VIDEO_DECODE=1` to expose Vulkan Video.
+The startup log identifies the adapter and prints `FFmpeg Vulkan decode →
+libplacebo → wgpu shared texture` when the first frame uses this path.
+
+The hardware regression test needs a 30-frame red/green H.264 clip.
+Generate it with the FFmpeg CLI and run the test:
+
+```sh
+ffmpeg -hide_banner -loglevel error \
+  -f lavfi -i "nullsrc=s=1280x720:r=30,geq=lum='if(mod(N,2),145,81)':cb='if(mod(N,2),54,90)':cr='if(mod(N,2),34,240)'" \
+  -frames:v 30 -c:v libx264 -preset fast -pix_fmt yuv420p \
+  -colorspace smpte170m -color_range tv -y /tmp/plico-player-test.mp4
+
+ANV_VIDEO_DECODE=1 PLICO_TEST_GPU=Intel PLICO_TEST_VIDEO=/tmp/plico-player-test.mp4 \
+  cargo test --locked ffcine_maps_hardware_frames_into_the_actual_plico_scene \
+  -- --ignored --nocapture
+```
+
+The test checks the displayed output pixels, seek-back and that Plico's
+image upload count stays unchanged.
+
+## Plico development revisions
+
+The lockfile pins Plico to a Git revision. If that revision is still local,
+use a Git URL rewrite for an individual Cargo command. The local Plico clone
+must contain the exact pinned commit.
+
+```sh
+plico_checkout="$(cd ../plico && pwd)"
+env CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_COUNT=1 \
+  GIT_CONFIG_KEY_0="url.file://$plico_checkout/.insteadOf" \
+  GIT_CONFIG_VALUE_0=https://github.com/SunDoge/plico.git \
+  cargo run --locked -- "/path/to/video.mp4"
+```
 
 ## License
 
-Plico Player is licensed under GPL-3.0-or-later. mpv is GPLv2+ by default and can only be built
-as LGPLv2.1+ under its documented restricted configuration; linked dependencies such as FFmpeg
-can change the effective license again. Distributors must audit the exact libmpv/FFmpeg build they
-ship and provide the corresponding notices and source as required.
-
-Plico remains separately licensed under its own license. The app pins its Plico Git revision so
-building it does not depend on an adjacent framework checkout.
+Plico Player is licensed under GPL-3.0-or-later. Plico and the native
+libraries retain their own licenses. The repository ships source and uses
+the installed FFmpeg, libplacebo and SDL2 libraries.

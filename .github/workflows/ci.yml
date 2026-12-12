@@ -4,16 +4,45 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  linux:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native development dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
+            pkg-config clang libclang-dev meson ninja-build python3-jinja2 libshaderc-dev \
+            libvulkan-dev libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
+            libsdl2-dev libpango1.0-dev libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libx11-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: rustfmt, clippy
-      - name: Install libmpv
-        run: sudo apt-get update && sudo apt-get install -y libmpv-dev
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          toolchain: stable
+          components: rustfmt,clippy
+          cache: false
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build libplacebo 7.387.0
+        run: |
+          git init /tmp/libplacebo
+          git -C /tmp/libplacebo remote add origin https://github.com/haasn/libplacebo.git
+          git -C /tmp/libplacebo fetch --depth 1 origin 275f7dea27924cdd34ab2e6c20e448b6bc4fab65
+          git -C /tmp/libplacebo checkout --detach FETCH_HEAD
+          git -C /tmp/libplacebo submodule update --init --depth 1 \
+            3rdparty/Vulkan-Headers 3rdparty/fast_float
+          meson setup /tmp/libplacebo-build /tmp/libplacebo --prefix /usr/local --libdir lib \
+            -Dbuildtype=release -Dvulkan=enabled -Dshaderc=enabled -Dglslang=disabled \
+            -Dopengl=disabled -Ddemos=false -Dtests=false -Dlibdovi=disabled
+          ninja -C /tmp/libplacebo-build install
+          echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/usr/local/lib" >> "$GITHUB_ENV"
+      - run: cargo clippy --locked --all-targets --no-deps -- -D warnings
       - run: cargo test --locked
