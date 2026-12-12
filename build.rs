@@ -9,6 +9,12 @@ mod sys;
 mod av;
 
 fn main() {
+    // Keep Pixi libraries local to the player instead of changing the loader
+    // path for cargo, rustc and every command in the activated environment.
+    println!("cargo:rerun-if-env-changed=PLAYER_LIB_DIR");
+    if let Ok(dir) = std::env::var("PLAYER_LIB_DIR") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
+    }
     println!("cargo:rerun-if-changed=src/ffmpeg/sys.rs");
     let mut build = cc::Build::new();
     // Rust allocates pl_frame and C writes into it. Check the header ABI at compile time.

@@ -9,17 +9,33 @@ Muting consumes samples without seeking or restarting the decoder.
 
 ## Run
 
-Install a C compiler, pkg-config, FFmpeg 7.1 development libraries for
-`libavformat`, `libavcodec`, `libavutil`, and `libswresample`, plus libplacebo **7.387.x**, ALSA (Linux) and Vulkan development packages, and
-a Vulkan driver. Tested on Linux with FFmpeg 7.1.6, libplacebo 7.387.0, and
-CPAL 0.18.2. For a non-system libplacebo installation, point
-`PKG_CONFIG_PATH` to its pkg-config directory and include its shared
-library directory in the runtime loader search path.
+Install Pixi, Rust, a C compiler, pkg-config and the Plico desktop build
+dependencies. Linux also needs ALSA development headers and a Vulkan driver.
+Pixi supplies libplacebo 7.387 and Vulkan headers. Commit `pixi.lock` with
+dependency changes.
+
+On Linux the default environment uses system FFmpeg 7.1 for Vulkan Video.
+Install the development packages for `libavformat`, `libavcodec`, `libavutil`
+and `libswresample`. Check that `ffmpeg -hwaccels` lists `vulkan` for hardware
+playback. On macOS the default environment includes FFmpeg from conda-forge.
 
 ```sh
-cargo run --locked
-cargo run --locked -- "/path/to/video.mp4"
+pixi install --locked
+pixi run play
+pixi run play "/path/to/video.mp4"
+pixi run test
 ```
+
+For development without system FFmpeg, use `pixi run -e bundled play "/path/to/video.mp4"`.
+This environment includes conda-forge FFmpeg 7.1.1. Its Linux build lacks
+Vulkan Video, so the player decodes on the CPU and renders via libplacebo.
+Both environments set pkg-config search paths and embed the local environment
+library directory in the development binary's runtime search path. Rebuild
+after moving the checkout. This does not produce a portable release bundle.
+
+The lock covers Linux and macOS on x86-64 and ARM64. Playback has been tested
+on Linux x86-64 only. The Plico Git revision may require the local checkout
+described below.
 
 Use **Open…**, or drop a local file on the window. Playback starts when the
 file is ready. The timeline seeks on release while dragging. At the end of
@@ -58,7 +74,7 @@ ffmpeg -hide_banner -loglevel error \
   -colorspace smpte170m -color_range tv -y /tmp/plico-player-test.mp4
 
 ANV_VIDEO_DECODE=1 PLICO_TEST_GPU=Intel PLICO_TEST_VIDEO=/tmp/plico-player-test.mp4 \
-  cargo test --locked libplacebo_maps_hardware_frames_into_the_actual_plico_scene \
+  pixi run --locked cargo test --locked libplacebo_maps_hardware_frames_into_the_actual_plico_scene \
   -- --ignored --nocapture
 ```
 
@@ -69,8 +85,8 @@ The same fixture can exercise the software decoder. The CPAL test uses a
 separate clip containing at least four seconds of audio and plays sound.
 
 ```sh
-PLICO_TEST_VIDEO=/tmp/plico-player-test.mp4 cargo test --locked software_decode_and_rewind -- --ignored
-PLICO_TEST_AUDIO=/path/to/audio.wav cargo test --locked cpal_play_pause_seek -- --ignored
+PLICO_TEST_VIDEO=/tmp/plico-player-test.mp4 pixi run --locked cargo test --locked software_decode_and_rewind -- --ignored
+PLICO_TEST_AUDIO=/path/to/audio.wav pixi run --locked cargo test --locked cpal_play_pause_seek -- --ignored
 ```
 
 ## Updating the FFmpeg and libplacebo bindings
@@ -81,13 +97,13 @@ and reads the headers selected by pkg-config. The native build rejects a
 different `PL_API_VER` or FFmpeg library ABI major. The current FFmpeg library
 majors are avformat 61, avcodec 61, avutil 59 and swresample 5.
 
-When upgrading either library, update the CI version and regenerate on Linux
+When upgrading either library, update the dependency and lockfile and regenerate on Linux
 x86-64 with the matching development headers. Review and commit the diff
 after running the hardware test above.
 
 ```sh
-cargo xtask bindings
-cargo test --locked
+pixi run --locked bindings
+pixi run --locked cargo test --locked
 ```
 
 ## Plico development revisions
@@ -101,7 +117,7 @@ plico_checkout="$(cd ../plico && pwd)"
 env CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_COUNT=1 \
   GIT_CONFIG_KEY_0="url.file://$plico_checkout/.insteadOf" \
   GIT_CONFIG_VALUE_0=https://github.com/SunDoge/plico.git \
-  cargo run --locked -- "/path/to/video.mp4"
+  pixi run --locked play "/path/to/video.mp4"
 ```
 
 ## License

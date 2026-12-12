@@ -17,7 +17,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
-            pkg-config clang libclang-dev meson ninja-build python3-jinja2 libshaderc-dev \
+            pkg-config clang libclang-dev zstd \
             libvulkan-dev libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
             libasound2-dev libpango1.0-dev libfontconfig1-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libx11-dev
@@ -30,24 +30,16 @@ jobs:
           components: rustfmt,clippy
           cache: false
       - run: cargo fmt --check
-      - name: Build libplacebo 7.387.0
-        run: |
-          git init /tmp/libplacebo
-          git -C /tmp/libplacebo remote add origin https://github.com/haasn/libplacebo.git
-          git -C /tmp/libplacebo fetch --depth 1 origin 275f7dea27924cdd34ab2e6c20e448b6bc4fab65
-          git -C /tmp/libplacebo checkout --detach FETCH_HEAD
-          git -C /tmp/libplacebo submodule update --init --depth 1 \
-            3rdparty/Vulkan-Headers 3rdparty/fast_float
-          meson setup /tmp/libplacebo-build /tmp/libplacebo --prefix /usr/local --libdir lib \
-            -Dbuildtype=release -Dvulkan=enabled -Dshaderc=enabled -Dglslang=disabled \
-            -Dopengl=disabled -Ddemos=false -Dtests=false -Dlibdovi=disabled
-          ninja -C /tmp/libplacebo-build install
-          echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=/usr/local/lib" >> "$GITHUB_ENV"
+      - uses: prefix-dev/setup-pixi@5185adfbffb4bd703da3010310260805d89ebb11 # v0.9.6
+        with:
+          pixi-version: v0.85.0
+          locked: true
+          environments: default
+          cache: true
       - name: Check generated native bindings
         run: |
           cargo fmt --manifest-path xtask/Cargo.toml --check
-          cargo xtask bindings
+          pixi run --locked bindings
           git diff --exit-code -- src/placebo/sys.rs src/ffmpeg/sys.rs
-      - run: cargo clippy --locked --all-targets --no-deps -- -D warnings
-      - run: cargo test --locked
+      - run: pixi run --locked cargo clippy --locked --all-targets --no-deps -- -D warnings
+      - run: pixi run --locked test

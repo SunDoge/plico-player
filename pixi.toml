@@ -1,0 +1,29 @@
+[workspace]
+name = "plico-player"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64"]
+
+[dependencies]
+libplacebo = "7.387.*"
+libvulkan-headers = "1.*"
+
+# Linux hardware playback needs a Vulkan-enabled FFmpeg. The conda-forge
+# 7.1 build supports software decoding only in this player.
+[target.osx.dependencies]
+ffmpeg = "7.1.*"
+
+[feature.bundled.dependencies]
+ffmpeg = "7.1.*"
+
+[environments]
+bundled = ["bundled"]
+
+[activation.env]
+PKG_CONFIG_PATH = "$CONDA_PREFIX/lib/pkgconfig:$PKG_CONFIG_PATH"
+PLAYER_LIB_DIR = "$CONDA_PREFIX/lib"
+
+[tasks]
+build = "cargo build --locked"
+play = "cargo run --locked --"
+test = "cargo test --locked"
+bindings = "cargo xtask bindings"
