@@ -19,7 +19,7 @@ jobs:
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
             pkg-config clang libclang-dev meson ninja-build python3-jinja2 libshaderc-dev \
             libvulkan-dev libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
-            libsdl2-dev libpango1.0-dev libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libasound2-dev libpango1.0-dev libfontconfig1-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libx11-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,10 +44,10 @@ jobs:
           ninja -C /tmp/libplacebo-build install
           echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=/usr/local/lib" >> "$GITHUB_ENV"
-      - name: Check generated libplacebo bindings
+      - name: Check generated native bindings
         run: |
           cargo fmt --manifest-path xtask/Cargo.toml --check
           cargo xtask bindings
-          git diff --exit-code -- src/placebo/sys.rs
+          git diff --exit-code -- src/placebo/sys.rs src/ffmpeg/sys.rs
       - run: cargo clippy --locked --all-targets --no-deps -- -D warnings
       - run: cargo test --locked

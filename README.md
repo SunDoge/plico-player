@@ -1,17 +1,18 @@
 # Plico Player
 
 A desktop player for local video files. FFmpeg demuxes and decodes video and
-audio. The player maps decoded frames and renders them through local
-libplacebo bindings.
-Plico displays the frames and SDL2 sends decoded audio to the system output. Playback follows
-timestamps from the media, with the audio queue driving the clock when active.
+audio through local bindings. Plico displays frames rendered by libplacebo.
+CPAL sends stereo samples to the default output device. Playback follows
+the audio callback's predicted presentation time while audio is available.
+The worker resamples to the device rate and keeps up to 1/6 second queued.
+Muting consumes samples without seeking or restarting the decoder.
 
 ## Run
 
-Install a C compiler, pkg-config, FFmpeg development libraries for
-`libavformat`, `libavcodec`, `libavutil`, and `libswresample`, plus libplacebo **7.387.x**, SDL2 and Vulkan development packages, and
+Install a C compiler, pkg-config, FFmpeg 7.1 development libraries for
+`libavformat`, `libavcodec`, `libavutil`, and `libswresample`, plus libplacebo **7.387.x**, ALSA (Linux) and Vulkan development packages, and
 a Vulkan driver. Tested on Linux with FFmpeg 7.1.6, libplacebo 7.387.0, and
-SDL2 2.32.4. For a non-system libplacebo installation, point
+CPAL 0.18.2. For a non-system libplacebo installation, point
 `PKG_CONFIG_PATH` to its pkg-config directory and include its shared
 library directory in the runtime loader search path.
 
@@ -64,14 +65,23 @@ ANV_VIDEO_DECODE=1 PLICO_TEST_GPU=Intel PLICO_TEST_VIDEO=/tmp/plico-player-test.
 The test checks the displayed output pixels, seek-back and that Plico's
 image upload count stays unchanged.
 
-## Updating the libplacebo bindings
+The same fixture can exercise the software decoder. The CPAL test uses a
+separate clip containing at least four seconds of audio and plays sound.
 
-Normal builds use the checked-in `src/placebo/sys.rs`. Only regeneration
+```sh
+PLICO_TEST_VIDEO=/tmp/plico-player-test.mp4 cargo test --locked software_decode_and_rewind -- --ignored
+PLICO_TEST_AUDIO=/path/to/audio.wav cargo test --locked cpal_play_pause_seek -- --ignored
+```
+
+## Updating the FFmpeg and libplacebo bindings
+
+Normal builds use the checked-in `src/placebo/sys.rs` and `src/ffmpeg/sys.rs`. Only regeneration
 requires libclang and rustfmt. The generator has a separate Cargo lockfile
 and reads the headers selected by pkg-config. The native build rejects a
-different `PL_API_VER` because Rust allocates the frame passed to C.
+different `PL_API_VER` or FFmpeg library ABI major. The current FFmpeg library
+majors are avformat 61, avcodec 61, avutil 59 and swresample 5.
 
-When upgrading libplacebo, update the CI version and regenerate on Linux
+When upgrading either library, update the CI version and regenerate on Linux
 x86-64 with the matching development headers. Review and commit the diff
 after running the hardware test above.
 
@@ -98,4 +108,4 @@ env CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_COUNT=1 \
 
 Plico Player is licensed under GPL-3.0-or-later. Plico and the native
 libraries retain their own licenses. The repository ships source and uses
-the installed FFmpeg, libplacebo and SDL2 libraries.
+the installed FFmpeg and libplacebo libraries.

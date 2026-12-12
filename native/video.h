@@ -1,12 +1,12 @@
 #ifndef PLICO_PLAYER_VIDEO_H
 #define PLICO_PLAYER_VIDEO_H
 
-#include "media.h"
+#include <libavformat/avformat.h>
+#define PLAYER_ERROR_SIZE 256
 #include <libplacebo/renderer.h>
 #include <libplacebo/vulkan.h>
 
 struct player_video {
-    struct media_stream stream;
     pl_log log;
     pl_vulkan vk;
     pl_renderer renderer;
@@ -15,7 +15,7 @@ struct player_video {
 };
 
 void video_close(struct player_video *);
-bool video_draw(struct player_video *, pl_tex, bool direct);
+bool video_draw(struct player_video *, pl_tex, const AVFrame *, bool direct);
 #ifdef __linux__
 bool video_check_direct_input(pl_gpu, const struct pl_frame *, const AVFrame *);
 #endif

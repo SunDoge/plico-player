@@ -13,7 +13,7 @@ use plico_renderer::ExternalSurface;
 use plico_wgpu::{ExternalGpuContext, ExternalTexture};
 use wgpu::hal::api::Vulkan;
 
-use crate::native::{ERROR_CAPACITY, Video, VideoFrame, error_text};
+use crate::native::{ERROR_CAPACITY, VideoFrame, error_text};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -33,7 +33,6 @@ struct Params {
 
 unsafe extern "C" {
     fn video_vulkan_open(
-        path: *const c_char,
         params: *const Params,
         ready: *mut vk::Semaphore,
         consumed: *mut vk::Semaphore,
@@ -41,11 +40,13 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn video_vulkan_close(video: *mut c_void);
     fn video_vulkan_target(video: *mut c_void, image: vk::Image, width: u32, height: u32) -> c_int;
-    fn video_vulkan_render(video: *mut c_void, revision: u64) -> c_int;
+    fn video_vulkan_render(video: *mut c_void, frame: *const c_void, revision: u64) -> c_int;
 }
 
 pub(super) struct SharedVideo {
-    native: NonNull<c_void>,
+    // Drop the codec before the imported features and extension arrays it borrows.
+    decoder: crate::ffmpeg::Decoder,
+    native: VulkanRenderer,
     ready: vk::Semaphore,
     consumed: vk::Semaphore,
     _extensions: Vec<*const c_char>,
@@ -65,7 +66,7 @@ impl SharedVideo {
         let mut error = [0; ERROR_CAPACITY];
         // SAFETY: The renderer owns these Vulkan handles. The bridge retains the device
         // and extension arrays. Neither decoder nor libplacebo submits off this thread.
-        let (native, extensions, instance_extensions) = unsafe {
+        let (native, decoder, extensions, instance_extensions) = unsafe {
             let hal = gpu
                 .device
                 .as_hal::<Vulkan>()
@@ -85,27 +86,29 @@ impl SharedVideo {
                 .iter()
                 .map(|e| e.as_ptr())
                 .collect();
-            let native = video_vulkan_open(
-                path.as_ptr(),
-                &Params {
-                    instance: instance.handle(),
-                    physical,
-                    device: hal.raw_device().handle(),
-                    extensions: extensions.as_ptr(),
-                    extension_count: extensions.len() as c_int,
-                    instance_extensions: instance_extensions.as_ptr(),
-                    instance_extension_count: instance_extensions.len() as c_int,
-                    graphics: hal.queue_family_index(),
-                    decode,
-                },
-                &mut ready,
-                &mut consumed,
-                error.as_mut_ptr(),
-            );
-            (native, extensions, instance_extensions)
+            let params = Params {
+                instance: instance.handle(),
+                physical,
+                device: hal.raw_device().handle(),
+                extensions: extensions.as_ptr(),
+                extension_count: extensions.len() as c_int,
+                instance_extensions: instance_extensions.as_ptr(),
+                instance_extension_count: instance_extensions.len() as c_int,
+                graphics: hal.queue_family_index(),
+                decode,
+            };
+            let native = video_vulkan_open(&params, &mut ready, &mut consumed, error.as_mut_ptr());
+            let native = VulkanRenderer(NonNull::new(native).ok_or_else(|| error_text(&error))?);
+            let decoder = crate::ffmpeg::Decoder::vulkan(
+                path,
+                native.0.as_ptr(),
+                (&raw const params).cast(),
+            )?;
+            (native, decoder, extensions, instance_extensions)
         };
         let mut video = Self {
-            native: NonNull::new(native).ok_or_else(|| error_text(&error))?,
+            native,
+            decoder,
             ready,
             consumed,
             _extensions: extensions,
@@ -118,11 +121,7 @@ impl SharedVideo {
             revision: 0,
         };
         // Force FFmpeg to negotiate the hardware profile before enabling playback.
-        video.frame = Some(
-            video
-                .use_decoder(Video::next)?
-                .ok_or("video contains no frames")?,
-        );
+        video.frame = Some(video.decoder.next()?.ok_or("video contains no frames")?);
         // Verify that the actual decoded format and shared image work before
         // advertising hardware playback. Keep the first frame for the worker.
         video.first_surface = Some(video.render_size(video.frame.as_ref().unwrap().output_size())?);
@@ -130,13 +129,8 @@ impl SharedVideo {
         Ok(video)
     }
 
-    fn use_decoder<T>(&mut self, f: impl FnOnce(&mut Video) -> T) -> T {
-        // SAFETY: The opaque hardware decoder embeds a player_video as its first member.
-        unsafe { Video::with_borrowed(self.native, f) }
-    }
-
     pub(super) fn info(&mut self) -> (Option<Duration>, bool) {
-        self.use_decoder(|video| (video.duration(), video.seekable()))
+        (self.decoder.duration(), self.decoder.seekable())
     }
 
     pub(super) fn next(&mut self) -> Result<Option<VideoFrame>, String> {
@@ -144,13 +138,13 @@ impl SharedVideo {
             Some(frame) => Ok(Some(frame)),
             None => {
                 self.first_surface = None;
-                self.use_decoder(Video::next)
+                self.decoder.next()
             }
         }
     }
 
     pub(super) fn seek(&mut self, at: Duration) -> Result<(), String> {
-        self.use_decoder(|video| video.seek(at))?;
+        self.decoder.seek(at)?;
         self.frame = None;
         self.first_surface = None;
         Ok(())
@@ -182,7 +176,14 @@ impl SharedVideo {
             .unwrap()
             .add_signal_semaphore(self.consumed, Some(self.revision));
         queue.submit([]);
-        if unsafe { video_vulkan_render(self.native.as_ptr(), self.revision) } == 0 {
+        if unsafe {
+            video_vulkan_render(
+                self.native.0.as_ptr(),
+                self.decoder.raw_frame(),
+                self.revision,
+            )
+        } == 0
+        {
             return Err("FFmpeg Vulkan frame could not be rendered to the shared image".into());
         }
         unsafe { queue.as_hal::<Vulkan>() }
@@ -254,7 +255,7 @@ impl SharedVideo {
         // Its initial clear/transition are queued before the consumed marker.
         let valid = unsafe {
             let hal = texture.as_hal::<Vulkan>().unwrap();
-            video_vulkan_target(self.native.as_ptr(), hal.raw_handle(), width, height) != 0
+            video_vulkan_target(self.native.0.as_ptr(), hal.raw_handle(), width, height) != 0
         };
         if !valid {
             // Keep even the failed target alive until the native wrapper is closed.
@@ -266,10 +267,12 @@ impl SharedVideo {
     }
 }
 
-impl Drop for SharedVideo {
+struct VulkanRenderer(NonNull<c_void>);
+
+impl Drop for VulkanRenderer {
     fn drop(&mut self) {
         // SAFETY: The native bridge drains both queues before freeing its Vulkan
         // wrappers and semaphores. Device and texture clones live past this call.
-        unsafe { video_vulkan_close(self.native.as_ptr()) }
+        unsafe { video_vulkan_close(self.0.as_ptr()) }
     }
 }

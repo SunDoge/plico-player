@@ -17,44 +17,20 @@ struct vulkan_params {
 };
 
 struct vulkan_video {
-    // Kept first so common FFmpeg video operations can use &video.
     struct player_video video;
     VkDevice device;
-    AVBufferRef *avdevice;
     VkPhysicalDeviceVulkan12Features features12;
     VkPhysicalDeviceSynchronization2Features sync;
     VkSemaphore ready;
     VkSemaphore consumed;
 };
 
-static enum AVPixelFormat vulkan_format(AVCodecContext *codec, const enum AVPixelFormat *format)
+// Populate the platform-specific AVVulkanDeviceContext using the same
+// feature chain as pl_vulkan_import. The Rust codec owns the reference.
+void video_device_features(struct vulkan_video *native, AVBufferRef *device,
+                           const struct vulkan_params *p)
 {
-    (void) codec;
-    for (; *format != AV_PIX_FMT_NONE; ++format)
-        if (*format == AV_PIX_FMT_VULKAN)
-            return *format;
-    return AV_PIX_FMT_NONE;
-}
-
-static int configure_decoder(AVCodecContext *codec, void *data)
-{
-    struct vulkan_video *native = data;
-    if (codec->codec_id != AV_CODEC_ID_H264)
-        return AVERROR(ENOSYS);
-
-    // All operations on the window's graphics queue are on the window thread.
-    codec->thread_count = 1;
-    codec->get_format = vulkan_format;
-    codec->hw_device_ctx = av_buffer_ref(native->avdevice);
-    return codec->hw_device_ctx ? 0 : AVERROR(ENOMEM);
-}
-
-static int ffmpeg_device(struct vulkan_video *native, const struct vulkan_params *p)
-{
-    native->avdevice = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
-    if (!native->avdevice)
-        return AVERROR(ENOMEM);
-    AVHWDeviceContext *hw = (void *) native->avdevice->data;
+    AVHWDeviceContext *hw = (void *) device->data;
     AVVulkanDeviceContext *vk = hw->hwctx;
     vk->get_proc_addr = vkGetInstanceProcAddr;
     vk->inst = p->instance;
@@ -90,7 +66,6 @@ static int ffmpeg_device(struct vulkan_video *native, const struct vulkan_params
     vk->nb_graphics_queues = vk->nb_tx_queues = vk->nb_comp_queues = vk->nb_decode_queues = 1;
 #pragma GCC diagnostic pop
 #endif
-    return av_hwdevice_ctx_init(native->avdevice);
 }
 
 void video_vulkan_close(struct vulkan_video *native)
@@ -100,7 +75,6 @@ void video_vulkan_close(struct vulkan_video *native)
     if (native->video.vk)
         pl_gpu_finish(native->video.vk->gpu);
     vkDeviceWaitIdle(native->device);
-    av_buffer_unref(&native->avdevice);
     if (native->ready)
         vkDestroySemaphore(native->device, native->ready, NULL);
     if (native->consumed)
@@ -109,12 +83,12 @@ void video_vulkan_close(struct vulkan_video *native)
     video_close(&native->video);
 }
 
-struct vulkan_video *video_vulkan_open(const char *path, const struct vulkan_params *p,
+struct vulkan_video *video_vulkan_open(const struct vulkan_params *p,
                                       VkSemaphore *ready, VkSemaphore *consumed, char *error)
 {
     struct vulkan_video *native = calloc(1, sizeof(*native));
     if (!native) {
-        media_error(error, "Allocate Vulkan video", AVERROR(ENOMEM));
+        snprintf(error, PLAYER_ERROR_SIZE, "Cannot allocate Vulkan renderer");
         return NULL;
     }
     native->device = p->device;
@@ -128,15 +102,6 @@ struct vulkan_video *video_vulkan_open(const char *path, const struct vulkan_par
         .pNext = &native->features12,
         .synchronization2 = VK_TRUE,
     };
-    int result = ffmpeg_device(native, p);
-    if (result >= 0)
-        result = media_open_with_decoder(&native->video.stream, path, AVMEDIA_TYPE_VIDEO,
-                                         configure_decoder, native);
-    if (result) {
-        media_error(error, "Open FFmpeg Vulkan Video", result == 1 ? AVERROR_STREAM_NOT_FOUND : result);
-        goto fail;
-    }
-
     native->video.log = pl_log_create(PL_API_VER, pl_log_params(
         .log_cb = pl_log_simple, .log_priv = stderr, .log_level = PL_LOG_WARN,
     ));
@@ -176,7 +141,6 @@ struct vulkan_video *video_vulkan_open(const char *path, const struct vulkan_par
 
 fail_vulkan:
     snprintf(error, PLAYER_ERROR_SIZE, "Could not initialize shared-device libplacebo rendering");
-fail:
     video_vulkan_close(native);
     return NULL;
 }
@@ -208,7 +172,7 @@ bool video_check_direct_input(pl_gpu gpu, const struct pl_frame *mapped, const A
     return true;
 }
 
-int video_vulkan_render(struct vulkan_video *native, uint64_t revision)
+int video_vulkan_render(struct vulkan_video *native, const AVFrame *frame, uint64_t revision)
 {
     pl_gpu gpu = native->video.vk->gpu;
     pl_tex target = native->video.output;
@@ -218,7 +182,7 @@ int video_vulkan_render(struct vulkan_video *native, uint64_t revision)
         .qf = VK_QUEUE_FAMILY_IGNORED,
         .semaphore = { native->consumed, revision },
     ));
-    if (!video_draw(&native->video, target, true))
+    if (!video_draw(&native->video, target, frame, true))
         return 0;
     if (!pl_vulkan_hold_ex(gpu, pl_vulkan_hold_params(
         .tex = target,

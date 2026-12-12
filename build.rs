@@ -3,11 +3,25 @@
 #[path = "src/placebo/sys.rs"]
 mod sys;
 
+#[allow(dead_code, non_camel_case_types, non_upper_case_globals, non_snake_case, clippy::all)]
+#[rustfmt::skip]
+#[path = "src/ffmpeg/sys.rs"]
+mod av;
+
 fn main() {
+    println!("cargo:rerun-if-changed=src/ffmpeg/sys.rs");
     let mut build = cc::Build::new();
     // Rust allocates pl_frame and C writes into it. Check the header ABI at compile time.
     println!("cargo:rerun-if-changed=src/placebo/sys.rs");
     build.define("PLAYER_PL_API_VER", sys::PL_API_VER.to_string().as_str());
+    for (name, value) in [
+        ("PLAYER_CODEC", av::LIBAVCODEC_VERSION_MAJOR),
+        ("PLAYER_FORMAT", av::LIBAVFORMAT_VERSION_MAJOR),
+        ("PLAYER_UTIL", av::LIBAVUTIL_VERSION_MAJOR),
+        ("PLAYER_SWR", av::LIBSWRESAMPLE_VERSION_MAJOR),
+    ] {
+        build.define(name, value.to_string().as_str());
+    }
     for package in [
         // Put the chosen libplacebo search path before system libraries.
         "libplacebo",
@@ -15,7 +29,6 @@ fn main() {
         "libavcodec",
         "libavutil",
         "libswresample",
-        "sdl2",
     ] {
         let mut config = pkg_config::Config::new();
         if package == "libplacebo" {
@@ -28,9 +41,7 @@ fn main() {
             build.include(path);
         }
     }
-    for source in [
-        "media.h", "video.h", "decode.c", "video.c", "audio.c", "vulkan.c",
-    ] {
+    for source in ["video.h", "video.c", "vulkan.c"] {
         println!("cargo:rerun-if-changed=native/{source}");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
@@ -40,6 +51,6 @@ fn main() {
     }
     build
         .std("gnu11")
-        .files(["native/decode.c", "native/video.c", "native/audio.c"])
+        .file("native/video.c")
         .compile("plico_player_native");
 }

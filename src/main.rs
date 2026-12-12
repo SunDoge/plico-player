@@ -1,3 +1,5 @@
+mod audio;
+mod ffmpeg;
 #[cfg(target_os = "linux")]
 mod gpu;
 mod native;

@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::native::{Audio, VideoFrame};
+use crate::{audio::Audio, native::VideoFrame};
 
 use super::video::Decoder;
 
@@ -21,7 +21,6 @@ struct Session<'a> {
     duration: Option<Duration>,
     seekable: bool,
     playing: bool,
-    muted: bool,
     position: Duration,
     wall: Instant,
     preview: bool,
@@ -46,6 +45,9 @@ pub(super) fn run(
         Ok(audio) => (audio, None),
         Err(error) => (None, Some(error)),
     };
+    if let Some(output) = &audio {
+        output.mute(muted);
+    }
     let (duration, seekable) = video.info();
     let session = Session {
         video,
@@ -55,7 +57,6 @@ pub(super) fn run(
         duration,
         seekable,
         playing: true,
-        muted,
         position: Duration::ZERO,
         wall: Instant::now(),
         preview: true,
@@ -120,10 +121,8 @@ impl Session<'_> {
             }
             Command::Seek(_) => {}
             Command::Mute(muted) => {
-                if self.muted != muted {
-                    self.muted = muted;
-                    // Replace the short queued audio tail so mute takes effect immediately.
-                    self.reposition_audio(self.position);
+                if let Some(audio) = &self.audio {
+                    audio.mute(muted);
                 }
             }
         }
@@ -166,7 +165,7 @@ impl Session<'_> {
         let now = Instant::now();
         if self.playing && !self.preview {
             let elapsed = now.saturating_duration_since(self.wall);
-            match self.audio.as_mut().map(|audio| audio.tick(self.muted)) {
+            match self.audio.as_mut().map(Audio::tick) {
                 Some(Ok(Some(position))) => self.position = self.position.max(position),
                 Some(Err(error)) => {
                     self.report(error);
