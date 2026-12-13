@@ -2,7 +2,7 @@
 # Compare both control materials over the same 120 Hz source in a private X11 session.
 set -euo pipefail
 if [[ ${1:-} != --session ]]; then
-    pixi run --locked -e tools bazel run //:cargo -- build --locked --release --features profiling
+    bazel run //:cargo -- build --locked --release --features profiling
     report=$(mktemp)
     trap 'rm -f "$report"' EXIT
     timeout 75 xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash "$0" --session "$report" >&2

@@ -13,7 +13,9 @@ fn main() {
     // path for cargo, rustc and every command in the activated environment.
     println!("cargo:rerun-if-env-changed=PLAYER_LIB_DIR");
     if let Ok(dir) = std::env::var("PLAYER_LIB_DIR") {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
+        for path in std::env::split_paths(&dir) {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", path.display());
+        }
     }
     println!("cargo:rerun-if-changed=src/ffmpeg/sys.rs");
     let mut build = cc::Build::new();

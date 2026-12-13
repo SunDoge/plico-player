@@ -24,4 +24,4 @@ clip windows.wmv -c:v wmv2
 clip flash.flv -c:v flv
 clip motion.avi -c:v mjpeg -pix_fmt yuvj422p
 clip open.ogv -c:v libtheora
-pixi run --locked -e tools bazel run //:check -- playback_format_matrix -- --ignored --nocapture
+bazel run //:check -- playback_format_matrix -- --ignored --nocapture

@@ -32,7 +32,7 @@ ffmpeg -loglevel error -f lavfi -i testsrc2=s=320x180:r=24:d=16 \
     -i "$work/cues.srt" -i "$work/chapters" -map 0:v -map 1:a -map 2:a -map 3:s -map_chapters 4 \
     -metadata:s:a:0 language=eng -metadata:s:a:1 language=jpn -metadata:s:s:0 language=zho \
     -c:v libx264 -preset ultrafast -g 24 -c:a pcm_s16le -c:s srt "$PLICO_TEST_TRACKS"
-pixi run --locked -e tools bazel run //:check -- media_tracks -- --ignored --nocapture
+bazel run //:check -- media_tracks -- --ignored --nocapture
 ffmpeg -loglevel error -i "$PLICO_TEST_TRACKS" -map 0:v -map 0:s -c copy "$work/silent.mkv"
 ffmpeg -loglevel error -i "$work/silent.mkv" -i "$work/cues.srt" \
     -map 0:v -map 0:s -map 1:s -c copy -metadata:s:s:0 language=zho -metadata:s:s:1 language=zho \
@@ -46,12 +46,12 @@ cp "$work/cues.srt" "$work/Show.010.srt"
 for ext in mkv en.srt zh-Hans.SRT; do
     cp "$work/Show.01.$ext" "$work/Bilingual.$ext"
 done
-pixi run --locked -e tools bazel run //:check -- mixed_sidecar_batch -- --ignored --nocapture
-pixi run --locked -e tools bazel run //:check -- paused_subtitle_sync -- --ignored --nocapture
-pixi run --locked -e tools bazel run //:check -- paused_bookmark_shortcuts -- --ignored --nocapture
+bazel run //:check -- mixed_sidecar_batch -- --ignored --nocapture
+bazel run //:check -- paused_subtitle_sync -- --ignored --nocapture
+bazel run //:check -- paused_bookmark_shortcuts -- --ignored --nocapture
 ffmpeg -loglevel error -f lavfi -i "color=red:s=640x360:d=1[a];color=blue:s=640x360:d=1[b];[a][b]concat=n=2:v=1:a=0" \
     -c:v libx264 -preset ultrafast "$work/red-blue.mkv"
 ffmpeg -loglevel error -f lavfi -i color=lime:s=640x360:d=2 \
     -c:v libx264 -preset ultrafast "$work/green.mkv"
-pixi run --locked -e tools bazel run //:check -- thumbnail_latest_request -- --ignored --nocapture
-pixi run --locked -e tools bazel run //:check -- subtitle_navigation_real_files -- --ignored --nocapture
+bazel run //:check -- thumbnail_latest_request -- --ignored --nocapture
+bazel run //:check -- subtitle_navigation_real_files -- --ignored --nocapture

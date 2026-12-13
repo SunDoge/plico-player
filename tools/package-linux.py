@@ -22,14 +22,11 @@ MEDIA = {
     "libavfilter": "ffmpeg-sdk",
     "libswscale": "ffmpeg-sdk",
     "libswresample": "ffmpeg-sdk",
-}
-PIXI = {
-    "libass": "libass",
-    "libiconv": "libiconv",
-    "libshaderc": "shaderc",
-    "libglslang": "glslang",
-    "libSPIRV-Tools": "spirv-tools",
-    "libSPIRV-Tools-opt": "spirv-tools",
+    "libass": "ass-sdk",
+    "libshaderc": "shaderc-sdk",
+    "libglslang": "shaderc-sdk",
+    "libSPIRV-Tools": "shaderc-sdk",
+    "libSPIRV-Tools-opt": "shaderc-sdk",
 }
 
 
@@ -55,8 +52,7 @@ def build():
     raise SystemExit("Cargo produced no player executable")
 
 
-def stage(binary, root, prefix):
-    sdk = {p.parent.name: p for p in map(Path, os.environ["PLAYER_LIB_DIR"].split(":"))}
+def stage(binary, root, sdk, patchelf):
     exe = root / "bin" / "plico-player"
     lib = root / "lib"
     exe.parent.mkdir(parents=True)
@@ -67,13 +63,13 @@ def stage(binary, root, prefix):
     bundled = {}
     while pending:
         path = pending.pop()
-        for name in output("patchelf", "--print-needed", path).splitlines():
+        for name in output(patchelf, "--print-needed", path).splitlines():
             if "/" in name:
                 raise SystemExit(f"Unexpected dependency path: {name}")
             key = name.partition(".so")[0]
-            if name in bundled or key not in MEDIA and key not in PIXI:
+            if name in bundled or key not in MEDIA:
                 continue
-            directory = sdk[MEDIA[key]] if key in MEDIA else prefix / "lib"
+            directory = sdk[MEDIA[key]]
             dest = lib / name
             shutil.copyfile(directory / name, dest)
             dest.chmod(0o755)
@@ -81,16 +77,16 @@ def stage(binary, root, prefix):
             pending.append(dest)
         # DT_RUNPATH is not inherited by transitive dependencies.
         rpath = "$ORIGIN/../lib" if path == exe else "$ORIGIN"
-        subprocess.run(["patchelf", "--set-rpath", rpath, path], check=True)
-    missing = (MEDIA.keys() | {"libass", "libshaderc"}) - set(bundled.values())
+        subprocess.run([patchelf, "--set-rpath", rpath, path], check=True)
+    missing = MEDIA.keys() - set(bundled.values())
     if missing:
         raise SystemExit(f"Missing media dependencies: {sorted(missing)}")
     return exe, bundled
 
 
-def notices(root, prefix, bundled, archives):
+def notices(root, bundled, archives, sdk):
     licenses = root / "licenses"
-    licenses.mkdir()
+    shutil.copytree(sdk["shaderc-sdk"].parent / "licenses", licenses)
     for file in ["LICENSE", "README.md", "MODULE.bazel", "Cargo.lock"]:
         shutil.copyfile(file, root / file)
     # Only read regular license files from the checksum-pinned sources.
@@ -110,29 +106,8 @@ def notices(root, prefix, bundled, archives):
                 dest = licenses.joinpath(*parts)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(source.extractfile(member).read())
-    packages = {}
-    for package in sorted({PIXI[k] for k in bundled.values() if k in PIXI}):
-        (metadata,) = (prefix / "conda-meta").glob(f"{package}-[0-9]*.json")
-        info = json.loads(metadata.read_text())
-        cache = Path(info["extracted_package_dir"]) / "info" / "licenses"
-        if not cache.is_dir():
-            raise SystemExit(
-                f"Restore the Pixi package cache for {package} before packaging"
-            )
-        shutil.copytree(cache, licenses / package)
-        packages[package] = {
-            k: info[k] for k in ("version", "license", "url", "sha256")
-        }
     (root / "media.json").write_text(
-        json.dumps(
-            {
-                "libraries": bundled,
-                "pixi": packages,
-            },
-            sort_keys=True,
-            indent=2,
-        )
-        + "\n"
+        json.dumps({"libraries": bundled}, sort_keys=True, indent=2) + "\n"
     )
 
 
@@ -174,18 +149,18 @@ def main():
     if sys.platform != "linux":
         raise SystemExit("The portable archive currently targets native Linux builds")
     binary = build()
-    prefix = Path(os.environ["CONDA_PREFIX"])
     manifest = tomllib.loads(Path("apps/player/Cargo.toml").read_text())
     name = f"plico-player-{manifest['package']['version']}-linux-{platform.machine()}"
     dist = Path("target/dist").resolve()
     dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dist, prefix="stage ") as tmp:
         root = Path(tmp) / name
-        exe, bundled = stage(binary, root, prefix)
+        sdk = {p.parent.name: p for p in map(Path, os.environ["PLAYER_LIB_DIR"].split(":"))}
+        exe, bundled = stage(binary, root, sdk, sys.argv[1])
         for asset in ("desktop.py", "plico-player.svg"):
             shutil.copyfile(Path("apps/player/linux") / asset, root / asset)
         verify(exe, bundled)
-        notices(root, prefix, bundled, sys.argv[1:])
+        notices(root, bundled, sys.argv[2:], sdk)
         archive = Path(tmp) / f"{name}.tar.xz"
         subprocess.run(
             [

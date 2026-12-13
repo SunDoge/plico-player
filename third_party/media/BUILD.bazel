@@ -8,13 +8,13 @@ config_setting(
 native_sdk(
     name = "dav1d",
     script = "dav1d.sh",
-    srcs = ["@dav1d_src//file"],
+    srcs = ["@dav1d_src//file", "env.sh", ":tools"],
 )
 
 native_sdk(
     name = "ffmpeg",
     script = "ffmpeg.sh",
-    srcs = ["@ffmpeg_src//file", "@vulkan_src//file", ":dav1d"],
+    srcs = ["@ffmpeg_src//file", "@vulkan_src//file", ":dav1d", "env.sh", ":tools"],
     options = select({
         ":software": ["off"],
         "//conditions:default": ["on"],
@@ -24,7 +24,62 @@ native_sdk(
 native_sdk(
     name = "placebo",
     script = "placebo.sh",
-    srcs = ["@placebo_src//file", "@vulkan_src//file", "@fast_float_src//file"],
+    srcs = ["@placebo_src//file", "@vulkan_src//file", "@fast_float_src//file", ":shaderc", "env.sh", ":tools"],
 )
 
-filegroup(name = "sdk", srcs = [":ffmpeg", ":placebo"], visibility = ["//visibility:public"])
+native_sdk(
+    name = "ass",
+    script = "ass.sh",
+    srcs = ["@ass_src//file", "env.sh", ":tools"],
+)
+
+filegroup(
+    name = "sdk",
+    srcs = [":ffmpeg", ":placebo", ":shaderc", ":ass"],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "mac",
+    constraint_values = ["@platforms//os:macos"],
+)
+
+config_setting(
+    name = "mac_intel",
+    constraint_values = ["@platforms//os:macos", "@platforms//cpu:x86_64"],
+)
+
+config_setting(
+    name = "linux_arm",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:aarch64"],
+)
+
+config_setting(
+    name = "linux_intel",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+)
+
+native_sdk(
+    name = "tools",
+    script = "tools.sh",
+    srcs = ["@meson_src//file", "@jinja_src//file", "@markupsafe_src//file"] + select({
+        ":mac": ["@ninja_mac_src//file"],
+        ":linux_arm": ["@ninja_linux_aarch64_src//file"],
+        ":linux_intel": ["@ninja_linux_src//file"],
+    }) + select({
+        ":mac_intel": ["@nasm_osx_64//file"],
+        ":linux_intel": ["@nasm_linux_64//file"],
+        "//conditions:default": [],
+    }),
+)
+
+native_sdk(
+    name = "shaderc",
+    script = "shaderc.sh",
+    srcs = select({
+        ":mac": ["@shaderc_osx_arm64//file", "@glslang_osx_arm64//file", "@spirv_osx_arm64//file"],
+        ":mac_intel": ["@shaderc_osx_64//file", "@glslang_osx_64//file", "@spirv_osx_64//file"],
+        ":linux_arm": ["@shaderc_linux_aarch64//file", "@glslang_linux_aarch64//file", "@spirv_linux_aarch64//file"],
+        ":linux_intel": ["@shaderc_linux_64//file", "@glslang_linux_64//file", "@spirv_linux_64//file"],
+    }),
+)

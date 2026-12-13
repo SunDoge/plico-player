@@ -7,7 +7,7 @@ probe is separate from the player and only runs a trusted local script.
 Use Bazel 9.3.3, GCC/G++, make, NASM, tar/xz, pkg-config, Meson, Python
 with Jinja2, Ninja, Vulkan and shaderc development packages. The normal
 Plico desktop dependencies and a Vulkan driver are also needed for the
-player. Start outside Pixi to avoid mixing native libraries. If a tool
+player. Start with a clean library path to avoid mixing native libraries. If a tool
 or SDK lives under /tmp, make it visible to the Bazel sandbox or move it
 to a normal install prefix.
 

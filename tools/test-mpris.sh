@@ -3,7 +3,7 @@
 set -euo pipefail
 if [[ ${1:-} != --session ]]; then
     if [[ -z ${PLICO_TEST_PLAYER:-} ]]; then
-        pixi run --locked -e tools bazel run //:cargo -- build --locked -p plico-player
+        bazel run //:cargo -- build --locked -p plico-player
     fi
     exec timeout 45 xvfb-run -a dbus-run-session --config-file="$PWD/tools/test-session.conf" -- bash "$0" --session
 fi

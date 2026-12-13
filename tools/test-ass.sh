@@ -25,11 +25,11 @@ ffmpeg -loglevel error -f lavfi -i color=0x283a58:s=640x360:d=10 \
     -c:v libx264 -preset ultrafast -g 25 "$work/styled.mp4"
 ffmpeg -loglevel error -i "$work/styled.mp4" -i "$work/styled.ass" \
     -map 0:v -map 1:s -c copy "$work/embedded.mkv"
-pixi run --locked -e tools bazel run //:check -- styled_subtitles -- --ignored --nocapture
+bazel run //:check -- styled_subtitles -- --ignored --nocapture
 cp "$work/styled.mp4" "$work/plain.mp4"
 printf '1\n00:00:01,000 --> 00:00:04,000\nA plain caption\nLine two\n' >"$work/plain.srt"
-PLICO_TEST_EXPORT="$work" pixi run --locked -e tools bazel run //:check -- export_visible_subtitles -- --ignored --nocapture
+PLICO_TEST_EXPORT="$work" bazel run //:check -- export_visible_subtitles -- --ignored --nocapture
 ffmpeg -loglevel error -i "$work/plain.mp4" -i "$work/plain.srt" \
     -map 0:v -map 1:s -c copy "$work/dual.mkv"
 printf '1\n00:00:01,500 --> 00:00:06,000\nTranslation\n' >"$work/translation.srt"
-pixi run --locked -e tools bazel run //:check -- dual_subtitles -- --ignored --nocapture
+bazel run //:check -- dual_subtitles -- --ignored --nocapture

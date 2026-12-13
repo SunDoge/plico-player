@@ -1,4 +1,5 @@
 module(name = "plico_player")
+bazel_dep(name = "platforms", version = "1.0.0")
 
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 
@@ -30,4 +31,147 @@ http_file(
     name = "dav1d_src",
     urls = ["https://downloads.videolan.org/pub/videolan/dav1d/1.5.1/dav1d-1.5.1.tar.xz"],
     sha256 = "401813f1f89fa8fd4295805aa5284d9aed9bc7fc1fdbe554af4292f64cbabe21",
+)
+
+http_file(
+    name = "ass_src",
+    urls = ["https://codeload.github.com/libass/libass/tar.gz/refs/tags/0.17.4"],
+    sha256 = "c287d180d93dc9c9021872574b618ac49027e84cc90e1289318b1ee68bb42251",
+)
+
+http_file(
+    name = "ninja_linux_src",
+    urls = ["https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-linux.zip"],
+    sha256 = "0830252db77884957a1a4b87b05a1e2d9b5f658b8367f82999a941884cbe0238",
+)
+
+http_file(
+    name = "ninja_linux_aarch64_src",
+    urls = ["https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-linux-aarch64.zip"],
+    sha256 = "740f1b9f9d8ae68438240a6a2f3f7a27fc8b1946d2024a6a6b25857ee877987b",
+)
+
+http_file(
+    name = "ninja_mac_src",
+    urls = ["https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-mac.zip"],
+    sha256 = "da7797794153629aca5570ef7c813342d0be214ba84632af886856e8f0063dd9",
+)
+
+http_file(
+    name = "meson_src",
+    urls = ["https://files.pythonhosted.org/packages/18/ca/0e3c232fb20f0707bbddf7bb639882a3dba8684bf2f9f4eced266775fcbc/meson-1.9.2.tar.gz"],
+    sha256 = "3499b59bb23982496e01e57b4103ac2f826f9c3a3f59e507a0a832487fe55e3d",
+)
+
+http_file(
+    name = "jinja_src",
+    urls = ["https://files.pythonhosted.org/packages/df/bf/f7da0350254c0ed7c72f3e33cef02e048281fec7ecec5f032d4aac52226b/jinja2-3.1.6.tar.gz"],
+    sha256 = "0137fb05990d35f1275a587e9aee6d56da821fc83491a0fb838183be43f66d6d",
+)
+
+http_file(
+    name = "markupsafe_src",
+    urls = ["https://files.pythonhosted.org/packages/7e/99/7690b6d4034fffd95959cbe0c02de8deb3098cc577c67bb6a24fe5d7caa7/markupsafe-3.0.3.tar.gz"],
+    sha256 = "722695808f4b6457b320fdc131280796bdceb04ab50fe1795cd540799ebe1698",
+)
+
+# Binary archives only. No package manager or environment activation.
+http_file(
+    name = "glslang_linux_64",
+    urls = ["https://conda.anaconda.org/conda-forge/linux-64/glslang-16.7.0-h980caa0_0.conda"],
+    sha256 = "679bb66ae89926bf34f50e17293e96cfef3e12626cf45a9a4833af2f6461d534",
+)
+
+http_file(
+    name = "nasm_linux_64",
+    urls = ["https://conda.anaconda.org/conda-forge/linux-64/nasm-2.16.03-h4bc722e_1.conda"],
+    sha256 = "d01bfa655ad08d33dc5830a5166c7b664143df24fab59d41df15f076c58000b6",
+)
+
+http_file(
+    name = "shaderc_linux_64",
+    urls = ["https://conda.anaconda.org/conda-forge/linux-64/shaderc-2026.5-h4e7696a_0.conda"],
+    sha256 = "a32639a386bbaefc21326ab18e880ae714e606f6849c88a3b8d064c17e9829db",
+)
+
+http_file(
+    name = "spirv_linux_64",
+    urls = ["https://conda.anaconda.org/conda-forge/linux-64/spirv-tools-2026.4-h7148c6a_2.conda"],
+    sha256 = "e8791349946b2c98ffa5cc67cf1525931e066aef8a01800d6f7c151444a3f052",
+)
+
+http_file(
+    name = "glslang_linux_aarch64",
+    urls = ["https://conda.anaconda.org/conda-forge/linux-aarch64/glslang-16.7.0-ha162a40_0.conda"],
+    sha256 = "a2ee8a914bde6235852045185f03bce4596f5b1a7a179012c92997d17a216d06",
+)
+
+http_file(
+    name = "shaderc_linux_aarch64",
+    urls = ["https://conda.anaconda.org/conda-forge/linux-aarch64/shaderc-2026.5-hf288d1a_0.conda"],
+    sha256 = "ff388ceea516abbfedea32fa1381166fe8d6cecbb5a3bc686ec4cc89a2409509",
+)
+
+http_file(
+    name = "spirv_linux_aarch64",
+    urls = ["https://conda.anaconda.org/conda-forge/linux-aarch64/spirv-tools-2026.4-hde6636f_2.conda"],
+    sha256 = "d058bbe500b0ef6c894762a459b51cf538d8012c1083b1fa373b3a9432f91f91",
+)
+
+http_file(
+    name = "glslang_osx_64",
+    urls = ["https://conda.anaconda.org/conda-forge/osx-64/glslang-16.7.0-hbe95d6f_0.conda"],
+    sha256 = "92a888a00f5a91721f26183a066efa802feb7d170cfdd72977773ce64626ecba",
+)
+
+http_file(
+    name = "nasm_osx_64",
+    urls = ["https://conda.anaconda.org/conda-forge/osx-64/nasm-2.16.03-hfdf4475_1.conda"],
+    sha256 = "67e4730cee8b72abdcd587e3407dad7eb5fb97b07754c673cb20583d2e528ac0",
+)
+
+http_file(
+    name = "shaderc_osx_64",
+    urls = ["https://conda.anaconda.org/conda-forge/osx-64/shaderc-2026.5-h79be849_0.conda"],
+    sha256 = "7cb95bf67d2aa5f5fd911a69971289fef47fee5e6fb21a8c65ae4079172dd980",
+)
+
+http_file(
+    name = "spirv_osx_64",
+    urls = ["https://conda.anaconda.org/conda-forge/osx-64/spirv-tools-2026.4-hf9f308f_2.conda"],
+    sha256 = "3014c4d49e708741a8da460ad459b4cc88583cd6d4497037eb2451f8103d6d67",
+)
+
+http_file(
+    name = "glslang_osx_arm64",
+    urls = ["https://conda.anaconda.org/conda-forge/osx-arm64/glslang-16.6.0-h1a33c25_0.conda"],
+    sha256 = "4d485440f96b81337b8f810488e695a0fda0aea540025d02c021ccce51837720",
+)
+
+http_file(
+    name = "shaderc_osx_arm64",
+    urls = ["https://conda.anaconda.org/conda-forge/osx-arm64/shaderc-2026.5-h0f27b35_0.conda"],
+    sha256 = "3d7b2f9b83fe9675c7ddde0e91f3ba3f3308939f7421c345fbb706f0fd22f943",
+)
+
+http_file(
+    name = "spirv_osx_arm64",
+    urls = ["https://conda.anaconda.org/conda-forge/osx-arm64/spirv-tools-2026.4-hc0b298b_2.conda"],
+    sha256 = "e3529ae4406adff290ae541501e3349b7d08d057720ae46c56f4a41a97922ad1",
+)
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "patchelf_x86",
+    urls = ["https://github.com/NixOS/patchelf/releases/download/0.18.0/patchelf-0.18.0-x86_64.tar.gz"],
+    sha256 = "ce84f2447fb7a8679e58bc54a20dc2b01b37b5802e12c57eece772a6f14bf3f0",
+    build_file_content = 'exports_files(["bin/patchelf"])',
+)
+
+http_archive(
+    name = "patchelf_arm",
+    urls = ["https://github.com/NixOS/patchelf/releases/download/0.18.0/patchelf-0.18.0-aarch64.tar.gz"],
+    sha256 = "ae13e2effe077e829be759182396b931d8f85cfb9cfe9d49385516ea367ef7b2",
+    build_file_content = 'exports_files(["bin/patchelf"])',
 )

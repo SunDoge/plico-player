@@ -10,4 +10,4 @@ ffmpeg -loglevel error -f lavfi \
     -i "color=red:s=320x180:r=24:d=6[a];color=blue:s=320x180:r=24:d=6[b];[a][b]concat=n=2:v=1:a=0" \
     -c:v libx264 -preset ultrafast -g 48 -sc_threshold 0 -hls_time 2 \
     -hls_playlist_type vod -f hls "$work/stream.m3u8"
-pixi run --locked -e tools bazel run //:check -- network_playback -- --ignored --nocapture
+bazel run //:check -- network_playback -- --ignored --nocapture

@@ -3,7 +3,7 @@
 set -euo pipefail
 if [[ ${1:-} != --session ]]; then
     if [[ -z ${PLICO_TEST_PLAYER:-} ]]; then
-        pixi run --locked -e tools bazel run //:cargo -- build --locked -p plico-player
+        bazel run //:cargo -- build --locked -p plico-player
     fi
     exec timeout 35 xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash "$0" --session
 fi

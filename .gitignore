@@ -1,6 +1,5 @@
 /target
 /xtask/target
-/.pixi/
 
 /bazel-*
 

@@ -38,5 +38,5 @@ ffmpeg -loglevel error -f lavfi -i color=0x283a58:s=640x360:d=10 \
     -c:v libx264 -preset ultrafast -g 25 "$work/sidecar.mp4"
 ffmpeg -loglevel error -copyts -i "$work/sidecar.mp4" -i "$work/sidecar.sup" \
     -map 0:v -map 1:s -c copy "$work/embedded.mkv"
-pixi run --locked -e tools bazel run //:check -- pgs_subtitles -- --ignored --nocapture
-PLICO_TEST_EXPORT="$work" pixi run --locked -e tools bazel run //:check -- export_visible_subtitles -- --ignored --nocapture
+bazel run //:check -- pgs_subtitles -- --ignored --nocapture
+PLICO_TEST_EXPORT="$work" bazel run //:check -- export_visible_subtitles -- --ignored --nocapture

@@ -7,40 +7,50 @@ the audio callback's predicted presentation time while audio is available.
 The worker resamples to the device rate and keeps up to 1/6 second queued.
 Muting consumes samples without seeking or restarting the decoder.
 
-## Linux development with Bazel
+## Build with Bazel
 
-Install Pixi, Rust, a C/C++ toolchain, make, pkg-config, tar, xz,
-zlib development files and the Plico desktop dependencies including ALSA.
-The Pixi tools environment provides Bazelisk via the `bazel` task.
-Use a Vulkan driver for playback. Run these commands from the repository root.
+Install Bazelisk as `bazel`, stable Rust, a C/C++ toolchain, Python 3.11+,
+make, pkg-config, unzip, tar, xz and zstd. On Linux install development
+packages for Vulkan, OpenSSL, zlib, FreeType, FriBidi, HarfBuzz, libunibreak,
+Fontconfig and the Plico desktop dependencies (ALSA, Pango, Wayland and X11).
+See the CI workflow for the Ubuntu package list. Use a Vulkan driver for playback.
+For macOS see the platform setup below. Run from the repository root.
 
 ```sh
-pixi run --locked -e tools bazel build //:media
-pixi run --locked -e tools bazel run //:player -- "/path/to/video.mp4"
-pixi run --locked -e tools bazel run //:check
+bazel build //:media
+bazel run //:player -- "/path/to/video.mp4"
+bazel run //:check
 ```
 
 The first command is optional. Both launchers depend on the native SDK.
-Bazel caches dav1d 1.5.1, FFmpeg 7.1.5 and libplacebo 7.387 independently.
-The static dav1d build is linked into libavcodec for AV1 software decoding
-and thumbnails. FFmpeg uses GnuTLS for HTTPS.
-Use `bazelisk run --define=vulkan=off //:player -- FILE` inside the tools
-environment to disable FFmpeg Vulkan decoding while keeping Vulkan rendering.
+Bazel builds FFmpeg 7.1.5 with a restricted protocol and filter list, static
+dav1d 1.5.1 for AV1, Vulkan-only libplacebo 7.387 and shared libass 0.17.4
+with Fontconfig on Linux or Core Text on macOS. FFmpeg uses OpenSSL on
+Linux and Secure Transport on macOS. To disable Linux Vulkan decoding
+while keeping GPU rendering use `bazel run --define=vulkan=off //:player -- FILE`.
+
+Bazel downloads checksum-pinned Ninja and patchelf release binaries, the
+Meson and Jinja Python sources and conda-forge binary archives for NASM
+(x86 only), shaderc, glslang and SPIRV-Tools. No environment activation
+or dependency solver is required. Bazel caches each native target separately.
+CI also persists the repository downloads, action cache and Cargo dependencies.
+The host still supplies the compiler, platform SDKs and system libraries.
+After changing a system toolchain or system library in place, use
+`bazel clean` to invalidate native outputs.
 
 ### Workspace layout
 
 - `apps/player` holds the Rust binary, its C bridge and checked-in bindings.
-  Run just this package with `bazelisk run //apps/player:check` in the tools
-  environment. The root `//:player` alias points to `//apps/player:player`
+  Run just this package with `bazel run //apps/player:check`. The root `//:player` alias points to `//apps/player:player`
   and `//:check` tests the whole Cargo workspace.
 - `third_party/media` owns native build flags. Source hashes live in
-  `MODULE.bazel`. Pixi supplies Meson, Ninja, NASM, shaderc, GnuTLS and libass 0.17.4.
+  `MODULE.bazel`.
 - `tools/bazel` contains the native build rule and Cargo launcher.
 - The root Cargo workspace owns Rust dependencies and incremental builds.
   `xtask` has its own lockfile for binding generation.
 
-`bazelisk build //:player` builds the launcher and libraries. Use
-`pixi run --locked -e tools bazel run //:cargo -- build --locked --workspace`
+`bazel build //:player` builds the launcher and libraries. Use
+`bazel run //:cargo -- build --locked --workspace`
 to compile the Rust executable without launching it. Cargo runs outside the
 Bazel action cache. Native builds use the host compiler and development
 binaries reference local library paths. Rebuild after moving the checkout.
@@ -50,7 +60,7 @@ binaries reference local library paths. Rebuild after moving the checkout.
 A source archive includes the exact Plico crates referenced by `Cargo.lock`
 under `framework/`, with their license files. The included Cargo configuration
 uses those sources even if the upstream Git revision is unavailable. Use the
-same Bazel commands as above. Registry dependencies, Pixi and Bazel inputs
+same Bazel commands as above. Registry dependencies and Bazel inputs
 still need downloads or local caches.
 
 To produce an archive from a Git checkout that can resolve the pinned framework,
@@ -62,15 +72,14 @@ vendors all locked dependencies, but only the framework travels with the source.
 ### Linux test archive
 
 ```sh
-pixi run --locked -e tools bazel run //:package
+bazel run //:package
 tools/test-package.sh target/dist/plico-player-0.1.0-linux-x86_64.tar.xz
 ```
 
 The first command builds the release executable and writes a tar.xz and
-SHA-256 file to `target/dist`. Keep the Pixi package cache available for
-license collection. Extract the archive and run `bin/plico-player FILE`.
+SHA-256 file to `target/dist`. Extract the archive and run `bin/plico-player FILE`.
 Keep the adjacent `lib/` directory intact. FFmpeg, libplacebo, libass and
-their private shader libraries load relative to the binary without Pixi.
+their private shader libraries load relative to the binary without a build environment.
 
 To add **Plico Player** to the application menu and **Open With** for local
 videos, music and playlists, run the following from the extracted directory.
@@ -94,7 +103,7 @@ Both can start the shared player. Handoff uses the current D-Bus session.
 Without a session bus, or when passing a network URL, launches stay independent.
 
 This is a native test build for a compatible Linux distribution. The host
-provides Vulkan and its drivers, ALSA, GnuTLS, fonts and desktop libraries.
+provides Vulkan and its drivers, ALSA, OpenSSL, fonts and desktop libraries.
 See `host-libraries.txt` for the build host's resolved system dependencies.
 Build on the oldest target distribution to control the glibc requirement.
 The archive includes native media notices and dependency metadata. Review
@@ -108,57 +117,24 @@ It also registers and removes a launcher in the private home and tests opening
 two files with GIO. Install Python 3, gio and desktop-file-utils for this step.
 Pass a second argument to save the captured PNG.
 
-## Alternative Pixi environments
+## macOS development
 
-Install Pixi, Rust, a C compiler, pkg-config and the Plico desktop build
-dependencies. Linux also needs ALSA development headers and a Vulkan driver.
-Pixi supplies libplacebo 7.387, libass 0.17.4 and Vulkan headers. Commit `pixi.lock` with
-dependency changes.
-
-On Linux the default environment uses system FFmpeg 7.1 for Vulkan Video.
-Install the development packages for `libavformat`, `libavcodec`, `libavutil`,
-`libswscale`, `libswresample` and `libavfilter` with the atempo filter. Check that `ffmpeg -hwaccels` lists `vulkan` for hardware
-playback. For AV1 software playback and previews, the system FFmpeg build
-must include libdav1d. On macOS the default environment includes FFmpeg
-from conda-forge.
+Use macOS 14 or newer, Xcode Command Line Tools and the build prerequisites above.
+Install the platform libraries and point the Vulkan loader at MoltenVK.
 
 ```sh
-pixi install --locked
-pixi run play
-pixi run play "/path/to/video.mp4"
-pixi run test
+brew install pkgconf zstd molten-vk vulkan-loader vulkan-headers freetype harfbuzz fribidi libunibreak
+export VK_ADD_DRIVER_FILES="$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json"
+bazel run //:check
+bazel run //:player -- "/path/to/video.mp4"
 ```
 
-For development without system FFmpeg, use `pixi run -e bundled play "/path/to/video.mp4"`.
-This environment includes conda-forge FFmpeg 7.1.1. Its Linux build lacks
-Vulkan Video, so the player decodes on the CPU and renders via libplacebo.
-Both environments set pkg-config search paths and embed the local environment
-library directory in the development binary's runtime search path. Rebuild
-after moving the checkout. This does not produce a portable release bundle.
-
-### macOS development
-
-Use macOS 14 or newer on Apple Silicon or Intel, Xcode Command Line Tools,
-Rust and Pixi 0.85.0. If the pinned Plico revision is unavailable, start
-from the source archive above. From its root, run
-
-```sh
-pixi install --locked
-pixi run --locked test
-pixi run --locked test-video
-pixi run --locked play "/path/to/video.mp4"
-```
-
-The Mac path uses FFmpeg software decoding. Pixi supplies MoltenVK and
-adds its driver manifest to the Vulkan loader search path for libplacebo.
-Run inside Pixi to keep the driver and native libraries available.
+The Mac path uses FFmpeg software decoding and MoltenVK for libplacebo.
 Vulkan Video decoding and shared textures are currently available on Linux.
-
-The macOS CI job builds the binary and runs tests that do not require a GPU.
-Run `test-video` on a Mac with Metal to check real frame colors, orientation,
-seeking and PNGs. Linux x86-64 is the only platform with verified playback
-so far. The macOS targets have passed Rust cross-checks and C bridge
-compilation, with native linking and on-device playback still unverified.
+CI links the Mac binary and runs tests that do not require a GPU.
+Run `bash tools/test-video.sh` on a Mac with Metal and a system FFmpeg CLI
+to check frame colors, orientation, seeking and PNGs. On-device playback
+has only been verified on Linux x86-64.
 
 ## Playback controls
 
@@ -946,7 +922,7 @@ this conversion.
 The CPAL test plays sound and needs at least four seconds of audio.
 
 ```sh
-PLICO_TEST_AUDIO=/path/to/audio.wav pixi run --locked -e tools bazel run //:check -- cpal_ -- --ignored --test-threads=1
+PLICO_TEST_AUDIO=/path/to/audio.wav bazel run //:check -- cpal_ -- --ignored --test-threads=1
 ```
 
 ## Updating the FFmpeg, libplacebo and libass bindings
@@ -963,8 +939,8 @@ x86-64 with the matching development headers. Review and commit the diff
 after running the hardware test above.
 
 ```sh
-pixi run --locked -e tools bazel run //:cargo -- xtask bindings
-pixi run --locked -e tools bazel run //:check
+bazel run //:cargo -- xtask bindings
+bazel run //:check
 ```
 
 ## Plico development revisions
@@ -978,7 +954,7 @@ plico_checkout="$(cd ../plico && pwd)"
 env CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_COUNT=1 \
   GIT_CONFIG_KEY_0="url.file://$plico_checkout/.insteadOf" \
   GIT_CONFIG_VALUE_0=https://github.com/SunDoge/plico.git \
-  pixi run --locked -e tools bazel run //:player -- "/path/to/video.mp4"
+  bazel run //:player -- "/path/to/video.mp4"
 ```
 
 ## License

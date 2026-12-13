@@ -1,14 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Also run against a Pixi-provided FFmpeg/libplacebo without the Linux SDK.
-runner=(pixi run --locked -e tools bazel run //:check --)
-if [[ ${1:-} == --cargo ]]; then
-    runner=(cargo test --locked -p plico-player)
-    if [[ $(uname -s) == Darwin && ! -r "${VK_ADD_DRIVER_FILES:-}" ]]; then
-        echo 'Missing MoltenVK driver manifest. Run pixi run --locked test-video.' >&2
-        exit 1
-    fi
-fi
+runner=(bazel run //:check --)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export PLICO_TEST_VIDEO="$work/alternating.mp4"

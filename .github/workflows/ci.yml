@@ -8,50 +8,12 @@ permissions:
   contents: read
 
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
-    container: debian:trixie
-    timeout-minutes: 25
-    steps:
-      - name: Install native development dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
-            pkg-config clang libclang-dev zstd fonts-dejavu-core \
-            libvulkan-dev zlib1g-dev xz-utils unzip \
-            libasound2-dev libpango1.0-dev libfontconfig1-dev libfreetype-dev libwayland-dev \
-            libxkbcommon-dev libx11-dev
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-        with:
-          toolchain: stable
-          components: rustfmt,clippy
-          cache: false
-      - run: cargo fmt --check
-      - uses: prefix-dev/setup-pixi@5185adfbffb4bd703da3010310260805d89ebb11 # v0.9.6
-        with:
-          pixi-version: v0.85.0
-          locked: true
-          environments: tools
-          cache: true
-      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
-        with:
-          bazelisk-cache: true
-          repository-cache: true
-          disk-cache: true
-          cache-version: ${{ hashFiles('pixi.lock') }}
-      - name: Check generated native bindings
-        run: |
-          cargo fmt --manifest-path xtask/Cargo.toml --check
-          pixi run --locked -e tools bazel run //:cargo -- xtask bindings
-          git diff --exit-code -- apps/player/src/ass/sys.rs apps/player/src/placebo/sys.rs apps/player/src/ffmpeg/sys.rs
-      - run: pixi run --locked -e tools bazel run //:cargo -- clippy --locked --workspace --all-targets --no-deps -- -D warnings
-      - run: pixi run --locked -e tools bazel run //:check
-
-  macos:
-    runs-on: macos-15
+  player:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,17 +23,41 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt,clippy
-          cache: false
-      - run: cargo fmt --check
-      - uses: prefix-dev/setup-pixi@5185adfbffb4bd703da3010310260805d89ebb11 # v0.9.6
-        with:
-          pixi-version: v0.85.0
-          locked: true
-          environments: default
           cache: true
-      - name: Check the Metal bridge and link the native player
+      - run: cargo fmt --check
+      - name: Linux platform libraries
+        if: runner.os == 'Linux'
         run: |
-          pixi run --locked bash -ec 'test -r "$VK_ADD_DRIVER_FILES" && test -r "$CONDA_PREFIX/lib/libMoltenVK.dylib"'
-          pixi run --locked build
-      - name: Run tests without requiring a GPU on the hosted runner
-        run: pixi run --locked test
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev zlib1g-dev libssl-dev \
+            libfribidi-dev libharfbuzz-dev libunibreak-dev libfontconfig1-dev libfreetype-dev \
+            libasound2-dev libpango1.0-dev libwayland-dev libxkbcommon-dev libx11-dev \
+            clang libclang-dev zstd fonts-dejavu-core
+      - name: macOS platform libraries
+        if: runner.os == 'macOS'
+        run: |
+          brew install pkgconf zstd molten-vk vulkan-loader vulkan-headers freetype harfbuzz fribidi libunibreak
+          echo "VK_ADD_DRIVER_FILES=$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json" >> "$GITHUB_ENV"
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+          disk-cache: true
+          cache-version: native-v1-${{ runner.arch }}
+      - name: Build native media libraries
+        run: bazel build //:media
+      - name: Check generated native bindings
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --manifest-path xtask/Cargo.toml --check
+          bazel run //:cargo -- xtask bindings
+          git diff --exit-code -- apps/player/src/ass/sys.rs apps/player/src/placebo/sys.rs apps/player/src/ffmpeg/sys.rs
+      - name: Lint player
+        if: runner.os == 'Linux'
+        run: bazel run //:cargo -- clippy --locked --workspace --all-targets --no-deps -- -D warnings
+      - name: Check the Metal bridge and link the native player
+        if: runner.os == 'macOS'
+        run: |
+          test -r "$VK_ADD_DRIVER_FILES"
+          bazel run //:cargo -- build --locked
+      - run: bazel run //:check
