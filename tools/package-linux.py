@@ -1,4 +1,4 @@
-"""Build and verify a relocatable Linux player via bazel run //:package."""
+"""Build and verify a relocatable Linux player via Bazel or Anvix."""
 
 import hashlib
 import json
@@ -158,7 +158,7 @@ def main():
     binary = build()
     manifest = tomllib.loads(Path("apps/player/Cargo.toml").read_text())
     name = f"plico-player-{manifest['package']['version']}-linux-{platform.machine()}"
-    dist = Path("target/dist").resolve()
+    dist = Path(os.environ.get("PLICO_PLAYER_DIST_DIR", "target/dist")).resolve()
     dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dist, prefix="stage ") as tmp:
         root = Path(tmp) / name

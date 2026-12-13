@@ -38,7 +38,55 @@ The host still supplies the compiler, platform SDKs and system libraries.
 After changing a system toolchain or system library in place, use
 `bazel clean` to invalidate native outputs.
 
-### Workspace layout
+## Build with Anvix on Linux
+
+Anvix can build the player alongside Bazel on x86_64 or aarch64. Install the
+Linux host dependencies listed above, Bun and curl. Use an Anvix build with
+Cargo environment expansion, `genrule.publish`, `command_run` and `__host`.
+From this repository, you can install a local copy of the CLI and its
+TypeScript compiler once.
+
+```sh
+mkdir -p .anvix
+/path/to/anvix/anvix bundle .anvix/bin
+export PATH="$PWD/.anvix/bin:$PATH"
+```
+
+Run the following commands from the player repository root:
+
+```sh
+anvix check                          # strict TypeScript and target checks
+anvix build :media                   # optional, built automatically below
+anvix build --debug :player
+anvix build --debug --cargo-native --daemon :player  # mutable Cargo output
+anvix daemon stop                    # optional, stops the workspace worker
+anvix run --debug :player -- "/path/to/video.mp4"
+anvix test --debug :check
+anvix run :cargo -- test --locked --workspace
+anvix run :package                   # Linux release archive in .anvix/dist
+bash tools/test-package.sh .anvix/dist/*.tar.xz
+```
+
+The root [BUILD.ts](BUILD.ts) declares the native SDK graph. It reuses the
+archive URLs and SHA-256 pins from MODULE.bazel and the scripts in
+third_party/media. [rules/sdk.ts](rules/sdk.ts) runs under Bun after Anvix
+type-checks the build rules. It can reuse downloaded archives from the
+default Linux Bazel repository cache or a `PLICO_DOWNLOAD_CACHE` directory
+containing `<sha256>/file`. Missing files are fetched over HTTPS. All archives
+must pass the same SHA-256 check. No Bazel command or bazel-bin output is
+required.
+
+Anvix stores SDKs in .anvix/cache and uses .anvix/cargo for Rust builds.
+Each SDK declares the files it publishes in BUILD.ts. A script change keeps
+the same SDK path when the published files and permissions stay identical.
+Enabling this for the first time can cause a one-time rebuild.
+`:player` builds the actual executable. Use `--debug` for the Cargo dev
+profile or omit it for release. The `:cargo` launcher forwards arguments
+directly to Cargo with the SDK environment. Both build systems use the same
+Linux packaging and relocation checks. The existing Bazel archive stays in
+target/dist. Use Bazel for macOS or the Vulkan-disabled configuration.
+
+## Workspace layout
 
 - `apps/player` holds the Rust binary, its C bridge and checked-in bindings.
   Run just this package with `bazel run //apps/player:check`. The root `//:player` alias points to `//apps/player:player`
