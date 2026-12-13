@@ -1,0 +1,33 @@
+module(name = "player_native")
+
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "ffmpeg_src",
+    urls = ["https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz"],
+    sha256 = "de668509caf9e35e3cd162473441fdb29538c6d96ed080292b3cf9e6fc5d558f",
+)
+
+http_file(
+    name = "placebo_src",
+    urls = ["https://codeload.github.com/haasn/libplacebo/tar.gz/275f7dea27924cdd34ab2e6c20e448b6bc4fab65"],
+    sha256 = "adbca47395410ada01414bc527e0103c716b9b758be857464c40e5ff0ec695be",
+)
+
+http_file(
+    name = "vulkan_src",
+    urls = ["https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/74d8a6cb930c68ef617b202c3ff3c59d919e086b"],
+    sha256 = "75967a8288ff16044a86d1af462b96d2e75c435937efb75f2bb4102ab0382f29",
+)
+
+http_file(
+    name = "fast_float_src",
+    urls = ["https://codeload.github.com/fastfloat/fast_float/tar.gz/97b54ca9e75f5303507699d27c6b4f4efe4641a1"],
+    sha256 = "2b132274539286e41f37857cac22aa8441d21bd86d55de825a3342b149f66801",
+)
+
+http_file(
+    name = "lua_src",
+    urls = ["https://www.lua.org/ftp/lua-5.4.8.tar.gz"],
+    sha256 = "4f18ddae154e793e46eeab727c59ef1c0c0c2b744e7b94219710d76f530629ae",
+)

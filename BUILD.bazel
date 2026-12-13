@@ -1,0 +1,29 @@
+load("//tools/bazel:cargo.bzl", "cargo")
+
+alias(name = "media", actual = "//third_party/media:sdk")
+
+cargo(
+    name = "cargo",
+    sdk = ":media",
+)
+
+alias(name = "player", actual = "//apps/player:player")
+
+cargo(
+    name = "check",
+    args = ["test", "--locked", "--workspace"],
+    sdk = ":media",
+)
+
+cargo(
+    name = "package",
+    runner = "tools/package-linux.py",
+    sdk = ":media",
+    data = [
+        "@ffmpeg_src//file",
+        "@dav1d_src//file",
+        "@placebo_src//file",
+        "@vulkan_src//file",
+        "@fast_float_src//file",
+    ],
+)

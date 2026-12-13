@@ -1,0 +1,1 @@
+build --action_env=PATH --action_env=PKG_CONFIG_PATH --action_env=LD_LIBRARY_PATH

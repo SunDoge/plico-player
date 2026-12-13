@@ -1,0 +1,44 @@
+load(":native.bzl", "native_sdk")
+
+config_setting(
+    name = "software",
+    define_values = {"vulkan": "off"},
+)
+
+native_sdk(
+    name = "ffmpeg",
+    script = "ffmpeg.sh",
+    srcs = ["@ffmpeg_src//file", "@vulkan_src//file"],
+    options = select({
+        ":software": ["off"],
+        "//conditions:default": ["on"],
+    }),
+)
+
+native_sdk(
+    name = "placebo",
+    script = "placebo.sh",
+    srcs = ["@placebo_src//file", "@vulkan_src//file", "@fast_float_src//file"],
+)
+
+native_sdk(
+    name = "lua",
+    script = "lua.sh",
+    srcs = ["@lua_src//file"],
+)
+
+filegroup(name = "media", srcs = [":ffmpeg", ":placebo"])
+
+native_sdk(
+    name = "probe",
+    script = "probe.sh",
+    srcs = ["probe.c", ":lua", ":ffmpeg", ":placebo"],
+)
+
+genrule(
+    name = "smoke",
+    srcs = ["config.lua", ":probe", ":ffmpeg", ":placebo"],
+    outs = ["result.txt"],
+    cmd = "LD_LIBRARY_PATH=$(location :ffmpeg)/lib:$(location :placebo)/lib:$$LD_LIBRARY_PATH " +
+          "$(location :probe)/probe $(location config.lua) > $@",
+)

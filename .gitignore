@@ -1,3 +1,7 @@
 /target
 /xtask/target
 /.pixi/
+
+/bazel-*
+
+*.o

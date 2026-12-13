@@ -1,9 +1,15 @@
 [workspace]
 name = "plico-player"
 channels = ["conda-forge"]
-platforms = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64"]
+platforms = [
+    "linux-64",
+    "linux-aarch64",
+    { name = "macos14-64", subdir = "osx-64", macos = "14.0" },
+    { name = "macos14-arm64", subdir = "osx-arm64", macos = "14.0" },
+]
 
 [dependencies]
+libass = "0.17.4.*"
 libplacebo = "7.387.*"
 libvulkan-headers = "1.*"
 
@@ -11,11 +17,17 @@ libvulkan-headers = "1.*"
 # 7.1 build supports software decoding only in this player.
 [target.osx.dependencies]
 ffmpeg = "7.1.*"
+moltenvk = "1.4.*"
+pkg-config = "0.29.*"
+
+[target.osx.activation.env]
+VK_ADD_DRIVER_FILES = "$CONDA_PREFIX/share/vulkan/icd.d/MoltenVK_icd.json"
 
 [feature.bundled.dependencies]
 ffmpeg = "7.1.*"
 
 [environments]
+tools = { features = ["build-tools"], no-default-feature = true }
 bundled = ["bundled"]
 
 [activation.env]
@@ -26,4 +38,23 @@ PLAYER_LIB_DIR = "$CONDA_PREFIX/lib"
 build = "cargo build --locked"
 play = "cargo run --locked --"
 test = "cargo test --locked"
+test-video = "bash tools/test-video.sh --cargo"
 bindings = "cargo xtask bindings"
+
+[feature.build-tools]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.build-tools.dependencies]
+libass = "0.17.4.*"
+nasm = "2.*"
+meson = "1.*"
+ninja = "1.*"
+jinja2 = "3.*"
+shaderc = "2026.*"
+libvulkan-headers = "1.*"
+libvulkan-loader = "1.*"
+gnutls = "3.8.*"
+patchelf = ">=0.19.3,<0.20"
+
+[feature.build-tools.activation.env]
+PKG_CONFIG_PATH = "$CONDA_PREFIX/lib/pkgconfig:$PKG_CONFIG_PATH"

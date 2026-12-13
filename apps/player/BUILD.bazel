@@ -1,0 +1,14 @@
+load("//tools/bazel:cargo.bzl", "cargo")
+
+cargo(
+    name = "player",
+    args = ["run", "--locked", "-p", "plico-player", "--"],
+    sdk = "//third_party/media:sdk",
+    visibility = ["//:__pkg__"],
+)
+
+cargo(
+    name = "check",
+    args = ["test", "--locked", "-p", "plico-player"],
+    sdk = "//third_party/media:sdk",
+)

@@ -1,0 +1,30 @@
+load("//tools/bazel:native.bzl", "native_sdk")
+
+config_setting(
+    name = "software",
+    define_values = {"vulkan": "off"},
+)
+
+native_sdk(
+    name = "dav1d",
+    script = "dav1d.sh",
+    srcs = ["@dav1d_src//file"],
+)
+
+native_sdk(
+    name = "ffmpeg",
+    script = "ffmpeg.sh",
+    srcs = ["@ffmpeg_src//file", "@vulkan_src//file", ":dav1d"],
+    options = select({
+        ":software": ["off"],
+        "//conditions:default": ["on"],
+    }),
+)
+
+native_sdk(
+    name = "placebo",
+    script = "placebo.sh",
+    srcs = ["@placebo_src//file", "@vulkan_src//file", "@fast_float_src//file"],
+)
+
+filegroup(name = "sdk", srcs = [":ffmpeg", ":placebo"], visibility = ["//visibility:public"])
