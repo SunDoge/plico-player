@@ -86,7 +86,14 @@ def stage(binary, root, sdk, patchelf):
 
 def notices(root, bundled, archives, sdk):
     licenses = root / "licenses"
-    shutil.copytree(sdk["shaderc-sdk"].parent / "licenses", licenses)
+    # Bazel output directories are read-only. Copy just the notices so the
+    # archive can also accept the source packages' licenses below.
+    shader_notices = sdk["shaderc-sdk"].parent / "licenses"
+    for notice in shader_notices.rglob("*"):
+        if notice.is_file():
+            dest = licenses / notice.relative_to(shader_notices)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(notice, dest)
     for file in ["LICENSE", "README.md", "MODULE.bazel", "Cargo.lock"]:
         shutil.copyfile(file, root / file)
     # Only read regular license files from the checksum-pinned sources.
