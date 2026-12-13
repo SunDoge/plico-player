@@ -9,6 +9,7 @@ platforms = [
 ]
 
 [dependencies]
+expat = "2.*"
 libass = "0.17.4.*"
 libplacebo = "7.387.*"
 libvulkan-headers = "1.*"
@@ -44,7 +45,12 @@ bindings = "cargo xtask bindings"
 [feature.build-tools]
 platforms = ["linux-64", "linux-aarch64"]
 
+[feature.build-tools.tasks]
+bazel = "bazelisk"
+
 [feature.build-tools.dependencies]
+bazelisk = "1.31.*"
+expat = "2.*"
 libass = "0.17.4.*"
 nasm = "2.*"
 meson = "1.*"

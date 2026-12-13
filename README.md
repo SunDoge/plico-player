@@ -9,8 +9,9 @@ Muting consumes samples without seeking or restarting the decoder.
 
 ## Linux development with Bazel
 
-Install Bazelisk, Pixi, Rust, a C/C++ toolchain, make, pkg-config, tar, xz,
+Install Pixi, Rust, a C/C++ toolchain, make, pkg-config, tar, xz,
 zlib development files and the Plico desktop dependencies including ALSA.
+The Pixi tools environment provides Bazelisk via the `bazel` task.
 Use a Vulkan driver for playback. Run these commands from the repository root.
 
 ```sh
@@ -23,13 +24,13 @@ The first command is optional. Both launchers depend on the native SDK.
 Bazel caches dav1d 1.5.1, FFmpeg 7.1.5 and libplacebo 7.387 independently.
 The static dav1d build is linked into libavcodec for AV1 software decoding
 and thumbnails. FFmpeg uses GnuTLS for HTTPS.
-Use `bazel run --define=vulkan=off //:player -- FILE` inside the tools
+Use `bazelisk run --define=vulkan=off //:player -- FILE` inside the tools
 environment to disable FFmpeg Vulkan decoding while keeping Vulkan rendering.
 
 ### Workspace layout
 
 - `apps/player` holds the Rust binary, its C bridge and checked-in bindings.
-  Run just this package with `bazel run //apps/player:check` in the tools
+  Run just this package with `bazelisk run //apps/player:check` in the tools
   environment. The root `//:player` alias points to `//apps/player:player`
   and `//:check` tests the whole Cargo workspace.
 - `third_party/media` owns native build flags. Source hashes live in
@@ -38,7 +39,7 @@ environment to disable FFmpeg Vulkan decoding while keeping Vulkan rendering.
 - The root Cargo workspace owns Rust dependencies and incremental builds.
   `xtask` has its own lockfile for binding generation.
 
-`bazel build //:player` builds the launcher and libraries. Use
+`bazelisk build //:player` builds the launcher and libraries. Use
 `pixi run --locked -e tools bazel run //:cargo -- build --locked --workspace`
 to compile the Rust executable without launching it. Cargo runs outside the
 Bazel action cache. Native builds use the host compiler and development
