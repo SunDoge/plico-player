@@ -69,7 +69,7 @@ fn hdr_ramps() {
         }
         #[cfg(target_os = "linux")]
         if std::env::var_os("PLICO_TEST_GPU").is_some() {
-            crate::gpu::tests::verify_hdr(&path, |render| {
+            crate::gpu::tests::verify_hdr(hdr.is_some(), &path, |render| {
                 for (tone_map, expected) in curves.into_iter().zip(samples) {
                     let mapped = ramp(&render(VideoSettings {
                         tone_map,

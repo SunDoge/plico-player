@@ -126,8 +126,19 @@ impl Keymap {
     }
 
     pub(super) fn keys(&self, binding: &'static Binding) -> &[Shortcut] {
-        self.custom(binding.1)
-            .map_or(binding.2, std::slice::from_ref)
+        if let Some(custom) = self.custom(binding.1) {
+            return std::slice::from_ref(custom);
+        }
+        // Digit overrides saved before percentage seeking take precedence.
+        if matches!(binding.1, SeekPercent(_))
+            && self
+                .custom
+                .iter()
+                .any(|(_, key)| key.repeating() == binding.2[0].repeating())
+        {
+            return &[];
+        }
+        binding.2
     }
 
     pub(in crate::view) fn label(&self, cmd: Command) -> String {

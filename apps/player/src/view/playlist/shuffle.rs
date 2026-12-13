@@ -2,7 +2,7 @@
 //! duplicate paths. Navigating backwards puts the displaced song back first.
 use std::collections::VecDeque;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Shuffle {
     past: VecDeque<usize>,
     upcoming: VecDeque<usize>,
@@ -23,6 +23,14 @@ impl Shuffle {
         let mut batch = range.collect::<Vec<_>>();
         fastrand::shuffle(&mut batch);
         self.upcoming.extend(batch);
+    }
+
+    pub(super) fn valid_for(&self, len: usize) -> bool {
+        len > 1 && self.past.iter().chain(&self.upcoming).all(|&i| i < len)
+    }
+
+    pub(super) fn upcoming(&self) -> impl Iterator<Item = usize> + '_ {
+        self.upcoming.iter().copied()
     }
 
     pub(super) fn next(&self) -> Option<usize> {
@@ -56,6 +64,13 @@ impl Shuffle {
             self.past.pop_front();
         }
         self.upcoming.pop_front().unwrap()
+    }
+
+    pub(super) fn queue_selected(&mut self, selected: &std::collections::BTreeSet<usize>) {
+        self.upcoming.retain(|i| !selected.contains(i));
+        for &index in selected.iter().rev() {
+            self.upcoming.push_front(index);
+        }
     }
 
     pub(super) fn queue_next(&mut self, index: usize) {
@@ -162,6 +177,7 @@ mod tests {
         view.set_gpu_context(None);
         view.apply(Action::Shuffle);
         view.edit_queue(3, Edit::Next);
+        view.edit_queue(0, Edit::MoveTo(3));
         let start = std::time::Instant::now();
         let mut played = Vec::new();
         loop {
@@ -177,7 +193,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(12), "{played:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(&played[..2], &[0, 3]);
+        assert_eq!(&played[..2], &[3, 2]);
         played.sort_unstable();
         assert_eq!(played, [0, 1, 2, 3]);
         assert!(view.apply(Action::Skip(false)));

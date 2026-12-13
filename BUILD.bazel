@@ -15,14 +15,28 @@ cargo(
     sdk = ":media",
 )
 
+config_setting(
+    name = "linux_arm",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:aarch64"],
+)
+
+config_setting(
+    name = "linux_intel",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+)
+
 cargo(
     name = "package",
-    runner = "tools/package-linux.py",
+    runner = select({
+        "@platforms//os:macos": "tools/package-macos.py",
+        "//conditions:default": "tools/package-linux.py",
+    }),
+    support = ["tools/player_package.py"],
     sdk = ":media",
-    target_compatible_with = ["@platforms//os:linux"],
     data = select({
-        "@platforms//cpu:aarch64": ["@patchelf_arm//:bin/patchelf"],
-        "@platforms//cpu:x86_64": ["@patchelf_x86//:bin/patchelf"],
+        "@platforms//os:macos": [],
+        ":linux_arm": ["@patchelf_arm//:bin/patchelf"],
+        ":linux_intel": ["@patchelf_x86//:bin/patchelf"],
     }) + [
         "@ass_src//file",
         "@ffmpeg_src//file",

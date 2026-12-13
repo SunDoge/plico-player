@@ -9,7 +9,13 @@ fn field(ui: &mut Ui<'_>, label: &str, value: &str) {
 }
 
 #[component]
-pub(super) fn panel(ui: &mut Ui<'_>, state: &Snapshot, width: f32, file: Option<&std::path::Path>) {
+pub(super) fn panel(
+    ui: &mut Ui<'_>,
+    state: &Snapshot,
+    width: f32,
+    file: Option<&std::path::Path>,
+) -> Option<Action> {
+    let mut action = None;
     let tracks = &state.tracks;
     sidebar::scroller()
         .width(width)
@@ -45,6 +51,8 @@ pub(super) fn panel(ui: &mut Ui<'_>, state: &Snapshot, width: f32, file: Option<
                 }
                 if let Some(picture) = &state.frame {
                     let path = match picture {
+                        #[cfg(target_os = "macos")]
+                        Picture::Bitmap(_) if state.videotoolbox => "VideoToolbox · libplacebo",
                         Picture::Bitmap(_) => "FFmpeg software · libplacebo",
                         #[cfg(target_os = "linux")]
                         Picture::External(_) => "Vulkan Video · libplacebo",
@@ -92,8 +100,22 @@ pub(super) fn panel(ui: &mut Ui<'_>, state: &Snapshot, width: f32, file: Option<
                     field(ui, "Secondary subtitles", &track.label);
                 }
                 if let Some(file) = file {
-                    field(ui, "Location", &file.to_string_lossy());
+                    field(
+                        ui,
+                        "Location",
+                        &crate::media::display(file).to_string_lossy(),
+                    );
+                    if !crate::media::is_url(file) {
+                        if button(location::REVEAL).width_full().show(ui).clicked() {
+                            action =
+                                Some(Action::File(location::Operation::Reveal, file.to_owned()));
+                        }
+                        if button(location::COPY).width_full().show(ui).clicked() {
+                            action = Some(Action::File(location::Operation::Copy, file.to_owned()));
+                        }
+                    }
                 }
             });
         });
+    action
 }

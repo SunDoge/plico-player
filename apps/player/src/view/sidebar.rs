@@ -79,9 +79,23 @@ impl PlayerView {
     #[component]
     fn sidebar(&mut self, ui: &mut Ui<'_>, state: &Snapshot, panel_width: f32, narrow: bool) {
         let action = match self.panel {
+            Some(Panel::Danmaku) => self.danmaku.panel(ui, panel_width, self.wake.clone()),
+            Some(Panel::Chapters) => chapters::panel(ui, state, panel_width),
             Some(Panel::Bookmarks) => self.bookmarks.panel(ui, state, panel_width),
-            Some(Panel::Playlist) => self.list.panel(ui, panel_width),
-            Some(Panel::Settings) => settings::panel(ui, self.settings, &self.sleep, panel_width),
+            Some(Panel::Playlist) => self.list.panel(
+                ui,
+                panel_width,
+                state.position,
+                &self.history,
+                self.settings.resume,
+            ),
+            Some(Panel::Settings) => settings::panel(
+                ui,
+                self.settings,
+                &self.sleep,
+                self.capture.folder.as_deref(),
+                panel_width,
+            ),
             Some(Panel::Recent) => recent::panel(ui, &self.history, panel_width),
             Some(Panel::Video) => video::panel(ui, state, panel_width),
             Some(Panel::Transcript) => self.transcript.panel(ui, state, panel_width),
@@ -91,21 +105,25 @@ impl PlayerView {
                 panel_width,
                 self.settings.caption_style,
                 &self.outputs,
+                &self.list,
             ),
-            Some(Panel::Equalizer) => equalizer::panel(ui, self.settings, panel_width),
-            Some(Panel::Info) => {
-                info::panel(
-                    ui,
-                    state,
-                    panel_width,
-                    self.path.as_deref().map(crate::media::display),
-                );
-                None
-            }
+            Some(Panel::Equalizer) => equalizer::panel(
+                ui,
+                &mut self.eq_presets,
+                self.settings,
+                state.replay_levels,
+                panel_width,
+            ),
+            Some(Panel::Info) => info::panel(ui, state, panel_width, self.path.as_deref()),
             None => None,
         };
         if let Some(action) = action {
-            if narrow && matches!(action, Action::Select(_) | Action::Seek { .. }) {
+            if narrow
+                && matches!(
+                    action,
+                    Action::Select(_) | Action::SelectAt(..) | Action::Seek { .. }
+                )
+            {
                 self.panel = None;
             }
             self.pending = Some(action);
@@ -134,7 +152,7 @@ mod tests {
         app.source.request_rebuild();
         app.frame();
         assert_eq!(divider(&app), 668.);
-        let [left, ..] = app.find("Auto-hide video controls").unwrap().bounds;
+        let [left, ..] = app.find("Pause video when hidden").unwrap().bounds;
         assert!(left >= divider(&app) + GAP / 2. + FOCUS_SPACE);
         for (phase, x) in [
             (PointerPhase::Down, 668.),
@@ -154,6 +172,8 @@ mod tests {
         }
         assert_eq!(app.view().settings.sidebar_width, 380);
         assert_eq!(divider(&app), 560.);
+        app.click("Settings section");
+        app.click("Window & video");
         app.click("Sidebar on left");
         assert!(app.view().settings.sidebar_left);
         assert_eq!(divider(&app), 400.);
@@ -161,7 +181,7 @@ mod tests {
         assert_eq!(divider(&app), 320.);
         app.resize(480, 480);
         assert!(app.find("Resize sidebar").is_none());
-        assert!(app.has_text("Playback"));
+        assert!(app.has_text("Settings"));
         app.resize(960, 620);
         assert_eq!(divider(&app), 400.);
         app.click_point(400., 130.);

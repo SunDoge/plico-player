@@ -144,3 +144,34 @@ fn series_plays_from_middle_and_respects_explicit_lists() {
     assert!(view.series_scan.is_none());
     assert_eq!(view.list.files, paths[1..2]);
 }
+
+#[test]
+fn discovery_moves_local_overrides_with_the_playing_episode() {
+    let files = [1, 2, 3].map(|i| PathBuf::from(format!("Show {i}.mp4")));
+    let mut view = PlayerView::with_files(vec![files[1].clone()]);
+    view.settings.auto_series = true;
+    let (tx, rx) = mpsc::channel();
+    view.series_scan = Some(Scan {
+        cancel: Arc::new(AtomicBool::new(false)),
+        rx,
+    });
+    let picture = crate::playback::VideoSettings {
+        turns: 1,
+        ..Default::default()
+    };
+    view.list.remember_picture(picture);
+    let sub = Attachment::primary(PathBuf::from("manual.srt"));
+    view.list.remember_subtitles(vec![sub.clone()]);
+    tx.send(Some(Queue {
+        files: files.into(),
+        current: 1,
+    }))
+    .unwrap();
+    assert!(view.poll_series());
+    assert_eq!(view.list.current, 1);
+    assert!(view.list.current_picture() == picture);
+    assert_eq!(view.list.current_subtitles(), [sub]);
+    view.list.choose(0);
+    assert!(view.list.current_picture() == Default::default());
+    assert!(view.list.current_subtitles().is_empty());
+}

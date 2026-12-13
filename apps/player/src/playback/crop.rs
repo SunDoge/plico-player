@@ -2,7 +2,7 @@
 //! Keeping the selection in picture space makes it follow subsequent edits.
 use super::VideoSettings;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Selection {
     // Millionths removed from each edge, [left, top], [right, bottom].
     margins: [[u32; 2]; 2],
@@ -19,6 +19,11 @@ pub(crate) fn unrotate([x, y]: [f64; 2], turns: i32) -> [f64; 2] {
 
 impl Selection {
     const SCALE: f64 = 1_000_000.;
+
+    pub(super) fn valid(self) -> bool {
+        let [lo, hi] = self.margins;
+        (0..2).all(|i| lo[i].saturating_add(hi[i]) <= 999_000)
+    }
 
     pub fn bounds(self) -> [[f64; 2]; 2] {
         let [lo, hi] = self.margins;

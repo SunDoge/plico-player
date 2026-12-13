@@ -1,6 +1,6 @@
 //! Positions are in final screen axes, relative to the center-cropped picture.
 //! Keep them fixed point for exact settings comparisons and cache keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Zoom {
     percent: u16,
     center: [i32; 2],
@@ -19,6 +19,8 @@ impl Default for Zoom {
 pub(crate) struct Navigation {
     pub reset: bool,
     pub steps: i32,
+    /// Absolute magnification for continuous pinch gestures.
+    pub target: Option<u16>,
     /// Pointer relative to the middle of the displayed image, in image widths/heights.
     pub anchor: [f64; 2],
     pub drag: [f64; 2],
@@ -27,6 +29,10 @@ pub(crate) struct Navigation {
 impl Zoom {
     const UNITS: f64 = 1_000_000.;
     pub const MAX: u16 = 400;
+
+    pub(super) fn valid(self) -> bool {
+        (100..=Self::MAX).contains(&self.percent) && self == self.shifted([0.; 2])
+    }
 
     pub fn percent(self) -> u16 {
         self.percent
@@ -49,7 +55,7 @@ impl Zoom {
         let percent = (i64::from(self.percent) + i64::from(delta.steps) * 10)
             .clamp(100, i64::from(Self::MAX)) as u16;
         self.shifted(delta.drag.map(|x| -x * 100. / f64::from(self.percent)))
-            .resized(percent, delta.anchor)
+            .resized(delta.target.unwrap_or(percent), delta.anchor)
     }
 
     fn shifted(mut self, offset: [f64; 2]) -> Self {

@@ -12,6 +12,17 @@ pub(super) fn panel(ui: &mut Ui<'_>, state: &Snapshot, width: f32) -> Option<Act
         .show(ui, |ui| {
             column().width(field).gap(8.).show(ui, |ui| {
                 if !state.music() {
+                    row().width(field).align(Align::Center).show(ui, |ui| {
+                        text("Video").weight(600).grow(1.).show(ui);
+                        if button("Reset video")
+                            .ghost()
+                            .disabled(geometry == Default::default())
+                            .show(ui)
+                            .clicked()
+                        {
+                            geometry = Default::default();
+                        }
+                    });
                     if let Some(transfer) = state.tracks.video().and_then(|v| v.hdr) {
                         use crate::playback::ToneMap;
                         fmt!("HDR ({transfer}) → SDR").weight(600).show(ui);
@@ -28,6 +39,42 @@ pub(super) fn panel(ui: &mut Ui<'_>, state: &Snapshot, width: f32) -> Option<Act
                             field,
                         );
                     }
+                    use crate::playback::Anime4k;
+                    choice(
+                        ui,
+                        "Anime4K upscaling",
+                        &mut geometry.anime4k,
+                        &[
+                            (Anime4k::Off, "Off"),
+                            (Anime4k::Light, "Light · CNN S"),
+                            (Anime4k::Balanced, "Balanced · CNN M"),
+                            (Anime4k::Quality, "Quality · CNN L"),
+                        ],
+                        field,
+                    );
+                    if geometry.anime4k != Anime4k::Off {
+                        text("Up to 2× · 4096 px long edge. Skips scales of 1.2× or less.")
+                            .color(Color::Muted)
+                            .wrap(true)
+                            .show(ui);
+                    }
+                    use crate::playback::Deinterlace;
+                    text("Deinterlace").weight(600).show(ui);
+                    choice(
+                        ui,
+                        "Deinterlace mode",
+                        &mut geometry.deinterlace,
+                        &[
+                            (Deinterlace::Auto, "Auto · follow source"),
+                            (Deinterlace::Off, "Off · weave"),
+                            (Deinterlace::Top, "Top field first"),
+                            (Deinterlace::Bottom, "Bottom field first"),
+                        ],
+                        field,
+                    );
+                    checkbox("Motion adaptive · BWDIF", &mut geometry.adaptive_fields)
+                        .disabled(geometry.deinterlace == Deinterlace::Off)
+                        .show(ui);
                     text("Aspect ratio").weight(600).show(ui);
                     let aspects = [
                         (Aspect::Original, "Original"),
@@ -108,30 +155,39 @@ pub(super) fn panel(ui: &mut Ui<'_>, state: &Snapshot, width: f32) -> Option<Act
                             }
                         }
                     });
-                    if button("Save frame as PNG…")
-                        .width(field)
-                        .disabled(state.frame.is_none())
-                        .show(ui)
-                        .clicked()
-                    {
-                        action = Some(Action::Capture);
-                    }
-                    if state.has_subtitles()
-                        && button("Save with subtitles…")
-                            .tooltip("Save frame with subtitles")
-                            .width(field)
-                            .disabled(state.frame.is_none())
-                            .show(ui)
-                            .clicked()
-                    {
-                        action = Some(Action::CaptureSubtitles);
+                    for (label, command, captions) in [
+                        ("Save frame…", Action::Capture, false),
+                        ("Save with subtitles…", Action::CaptureSubtitles, true),
+                        ("Copy frame", Action::CopyFrame(false), false),
+                        ("Copy with subtitles", Action::CopyFrame(true), true),
+                    ] {
+                        if (!captions || state.has_subtitles())
+                            && button(label)
+                                .key(label)
+                                .width(field)
+                                .disabled(state.frame.is_none())
+                                .show(ui)
+                                .clicked()
+                        {
+                            action = Some(command);
+                        }
                     }
                     color_controls(ui, &mut geometry.color, field);
                     if geometry != state.geometry {
                         action = Some(Action::Tool(VideoTool::VideoSettings(geometry)));
                     }
                 }
-                text("A–B loop").weight(600).show(ui);
+                row().width_full().align(Align::Center).show(ui, |ui| {
+                    text("A–B loop").weight(600).grow(1.).show(ui);
+                    if button("Edit…")
+                        .ghost()
+                        .disabled(!jump::available(state))
+                        .show(ui)
+                        .clicked()
+                    {
+                        action = Some(Action::EditLoop);
+                    }
+                });
                 let label = match state.region {
                     Loop::Off => "Set start",
                     Loop::Start(_) => "Set end",
@@ -139,10 +195,10 @@ pub(super) fn panel(ui: &mut Ui<'_>, state: &Snapshot, width: f32) -> Option<Act
                 };
                 if let Loop::Start(a) | Loop::Range(a, _) = state.region {
                     let end = match state.region {
-                        Loop::Range(_, b) => format!("{:.3}", b.as_secs_f64()),
+                        Loop::Range(_, b) => jump::timestamp(b),
                         _ => "…".to_string(),
                     };
-                    fmt!("{:.3} – {} s", a.as_secs_f64(), end)
+                    fmt!("{} – {}", jump::timestamp(a), end)
                         .color(Color::Muted)
                         .show(ui);
                 }
@@ -203,4 +259,43 @@ fn color_controls(ui: &mut Ui<'_>, color: &mut crate::playback::ColorControls, w
             });
         });
     }
+}
+
+#[test]
+fn upscaler_and_deinterlace_preserve_other_picture_settings() {
+    use crate::playback::Anime4k;
+    struct Harness(Snapshot);
+    impl TreeView for Harness {
+        #[component]
+        fn show(&mut self, ui: &mut Ui<'_>) {
+            if let Some(Action::Tool(VideoTool::VideoSettings(settings))) = panel(ui, &self.0, 272.)
+            {
+                self.0.geometry = settings;
+                ui.request_rebuild();
+            }
+        }
+    }
+    let mut state = Snapshot::default();
+    state.geometry.mirror = true;
+    let original = state.geometry;
+    let mut app =
+        plico_tree::TreeTester::with_viewport(Harness(state), plico_tree::Size::new(272., 600.));
+    app.click("Anime4K upscaling");
+    app.click("Balanced · CNN M");
+    let mut expected = original;
+    expected.anime4k = Anime4k::Balanced;
+    assert!(app.view().0.geometry == expected);
+    app.click("Anime4K upscaling");
+    app.click("Off");
+    assert!(app.view().0.geometry == original);
+    app.click("Deinterlace mode");
+    app.click("Bottom field first");
+    let mut expected = original;
+    expected.deinterlace = crate::playback::Deinterlace::Bottom;
+    assert!(app.view().0.geometry == expected);
+    app.click("Motion adaptive · BWDIF");
+    expected.adaptive_fields = true;
+    assert!(app.view().0.geometry == expected);
+    app.click("Reset video");
+    assert!(app.view().0.geometry == Default::default());
 }

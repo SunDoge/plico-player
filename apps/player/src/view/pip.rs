@@ -19,14 +19,15 @@ pub(super) struct Link {
 #[derive(Default)]
 struct Shared {
     epoch: u64,
-    interval: u8,
+    input: gestures::InputConfig,
     picture: Option<[u32; 2]>,
     glass: bool,
     keymap: shortcuts::Keymap,
     window: Option<WindowResourceKey>,
     wake: Option<WakeCallback>,
     state: Snapshot,
-    style: tracks::Style,
+    danmaku: danmaku::Display,
+    style: tracks::Styles,
     dirty: bool,
     closed: bool,
     commands: Vec<Command>,
@@ -150,7 +151,7 @@ impl PlayerView {
     fn publish(&self, state: Snapshot) {
         let mut shared = self.pip.shared.borrow_mut();
         shared.epoch = self.input_epoch;
-        shared.interval = self.settings.seek_seconds;
+        shared.input = (&self.settings).into();
         shared.glass = self.settings.glass_controls;
         if let Some(frame) = &state.frame {
             let size = frame.dimensions();
@@ -166,6 +167,7 @@ impl PlayerView {
         }
         shared.state = state;
         shared.keymap = self.keymap.clone();
+        shared.danmaku = self.danmaku.display.clone();
         shared.style = self.settings.caption_style;
         shared.wake = self.wake.clone();
         #[cfg(target_os = "linux")]
@@ -321,6 +323,7 @@ impl TreeView for Mini {
                 | Key::Stop
                 | Key::Mute
                 | Key::ToggleSubtitles
+                | Key::ToggleDanmaku
                 | Key::Rotate
                 | Key::Frame(_)
                 | Key::Skip(_)
@@ -360,10 +363,18 @@ impl TreeView for Mini {
             .background(Color::Literal(0))
             .show(ui, |ui| {
                 if let Some(frame) = &state.frame {
-                    picture(ui, state, frame, shared.style, false);
+                    picture(ui, state, frame, shared.style, false, &shared.danmaku);
                 }
                 let input = ui.keyed(shared.epoch, |ui| {
-                    gestures::region(ui, true, state, false, shared.interval, false, shared.glass)
+                    gestures::region(
+                        ui,
+                        true,
+                        state,
+                        false,
+                        shared.input,
+                        gestures::Stage::Pip,
+                        shared.glass,
+                    )
                 });
                 if input.fullscreen {
                     self.pending = Some(Command::Return);
@@ -418,6 +429,76 @@ impl TreeView for Mini {
 mod tests {
     use super::*;
     use plico_desktop::initial_window_resource_key;
+
+    #[test]
+    fn mini_forwards_pinch_and_uses_main_window_scroll_preferences() {
+        use plico_renderer::{
+            GestureEvent, GesturePhase, Point, PointerEvent, PointerPhase, UiEvent, WheelDeltaMode,
+            WheelEvent,
+        };
+        let mut view = PlayerView::default();
+        view.settings.vertical_wheel = gestures::WheelAction::Zoom;
+        view.publish(Snapshot {
+            frame: Some(Picture::Bitmap(
+                plico::Bitmap::from_rgba(2, 1, vec![255; 8]).unwrap(),
+            )),
+            ..Default::default()
+        });
+        let mini = Mini {
+            key: initial_window_resource_key(1),
+            link: Rc::downgrade(&view.pip.shared),
+            effects: Default::default(),
+            pending: None,
+            #[cfg(target_os = "linux")]
+            device: None,
+        };
+        let mut app =
+            plico_tree::TreeTester::with_viewport(mini, plico_tree::Size::new(480., 240.));
+        app.frame();
+        let position = Point { x: 360., y: 120. };
+        app.source.dispatch(
+            &mut app.text,
+            UiEvent::Pointer(PointerEvent {
+                position,
+                phase: PointerPhase::Move,
+                button: None,
+                buttons: 0,
+                modifiers: Modifiers::empty(),
+                properties: Default::default(),
+            }),
+        );
+        app.frame();
+        app.source.dispatch(
+            &mut app.text,
+            UiEvent::Gesture(GestureEvent::Pinch {
+                position: None,
+                delta: 0.5,
+                phase: GesturePhase::Started,
+            }),
+        );
+        app.frame();
+        app.source.dispatch(
+            &mut app.text,
+            UiEvent::Wheel(WheelEvent {
+                position,
+                delta_x: 0.,
+                delta_y: -40.,
+                delta_mode: WheelDeltaMode::Pixel,
+                phase: GesturePhase::Started,
+                modifiers: Modifiers::empty(),
+            }),
+        );
+        app.frame();
+        let shared = view.pip.shared.borrow();
+        let [Command::Navigate(pinch), Command::Navigate(wheel)] = shared.commands.as_slice()
+        else {
+            panic!("expected pinch and wheel navigation")
+        };
+        assert_eq!(pinch.target, Some(150));
+        assert_eq!(pinch.anchor, [0.25, 0.]);
+        assert_eq!(wheel.steps, 1);
+        assert_eq!(wheel.anchor, pinch.anchor);
+    }
 
     #[test]
     fn mini_closes_independently_and_does_not_keep_the_host_alive() {

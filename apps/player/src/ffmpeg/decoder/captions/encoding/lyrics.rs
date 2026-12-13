@@ -107,7 +107,8 @@ mod tests {
         assert_eq!(cues[0].start, Duration::from_millis(150));
         assert_eq!(cues[0].end, Duration::from_secs(2));
         assert_eq!(cues[1].start, Duration::from_millis(3900));
-        let mut playback = Captions::open(Source::local(&file), -1, None, Duration::ZERO).unwrap();
+        let mut playback =
+            Captions::open(Source::local(&file), -1, None, Duration::ZERO, None).unwrap();
         for (ms, expected) in [
             (5000, Some("你好")),
             (3000, None),

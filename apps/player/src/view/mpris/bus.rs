@@ -65,6 +65,9 @@ struct Player(Controls, Arc<Mutex<Status>>);
 fn metadata(track: &Track) -> Properties {
     let mut props = Properties::new();
     props.insert("mpris:trackid", Value::from(track.id.clone()));
+    if let Some(url) = track.art_url() {
+        props.insert("mpris:artUrl", Value::from(url));
+    }
     props.insert("xesam:title", Value::from(track.title.clone()));
     if let Some(d) = track.duration {
         props.insert("mpris:length", micros(d).into());
@@ -126,7 +129,8 @@ impl Player {
     }
     #[zbus(property)]
     fn metadata(&self) -> Properties {
-        metadata(&self.1.lock().unwrap().track)
+        let track = self.1.lock().unwrap().track.clone();
+        metadata(&track)
     }
     #[zbus(property(emits_changed_signal = "false"))]
     fn position(&self) -> i64 {
@@ -142,8 +146,8 @@ impl Player {
         if !volume.is_finite() {
             return Err(fdo::Error::InvalidArgs("Invalid volume".into()));
         }
-        self.0
-            .send(Command::Volume((volume.clamp(0., 1.) * 100.).round() as u8))
+        // The UI applies the configured ceiling to every input, including MPRIS.
+        self.0.send(Command::Volume((volume * 100.).round() as u8))
     }
     #[zbus(property)]
     fn minimum_rate(&self) -> f64 {

@@ -5,6 +5,8 @@ use std::ffi::CString;
 #[derive(Clone, Default)]
 pub(crate) struct Tracks {
     pub has_video: bool,
+    pub has_font_attachments: bool,
+    pub network_previews: bool,
     pub container: Option<String>,
     pub bitrate: i64,
     pub videos: Vec<VideoTrack>,
@@ -13,6 +15,8 @@ pub(crate) struct Tracks {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub cover: Option<plico::Bitmap>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub artwork: Option<std::sync::Arc<[u8]>>,
     pub audio: Vec<Track>,
     pub subtitles: Vec<Track>,
     pub chapters: Vec<Chapter>,
@@ -44,17 +48,20 @@ pub(crate) struct Track {
     pub(super) disposition: u32,
     pub charset: crate::subtitles::Charset,
     pub external: Option<CString>,
+    /// Retain session-only files through asynchronous retries and transcript scans.
+    pub download: Option<std::sync::Arc<tempfile::TempPath>>,
     pub audio_format: Option<String>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Chapter {
+    pub end: Option<Duration>,
     pub start: Duration,
     pub title: String,
 }
 
 // SAFETY: Callers supply an FFmpeg metadata dictionary owned by the open input.
-unsafe fn tag(dict: *mut AVDictionary, name: &CStr) -> Option<String> {
+pub(super) unsafe fn tag(dict: *mut AVDictionary, name: &CStr) -> Option<String> {
     unsafe {
         let entry = av_dict_get(dict, name.as_ptr(), null(), 0).as_ref()?;
         let value = CStr::from_ptr(entry.value).to_string_lossy();
@@ -73,6 +80,12 @@ impl Decoder {
             if let Some(format) = input.iformat.as_ref()
                 && !format.long_name.is_null()
             {
+                tracks.network_previews = !format.name.is_null()
+                    && CStr::from_ptr(format.name)
+                        .to_bytes()
+                        .split(|c| *c == b',')
+                        .any(|name| matches!(name, b"matroska" | b"mov" | b"mp4"))
+                    && self.seekable();
                 tracks.container = Some(
                     CStr::from_ptr(format.long_name)
                         .to_string_lossy()
@@ -143,12 +156,19 @@ impl Decoder {
                         }
                         continue;
                     }
+                    AVMEDIA_TYPE_ATTACHMENT
+                        if matches!(params.codec_id, AV_CODEC_ID_TTF | AV_CODEC_ID_OTF) =>
+                    {
+                        tracks.has_font_attachments = true;
+                        continue;
+                    }
                     AVMEDIA_TYPE_AUDIO => &mut tracks.audio,
                     AVMEDIA_TYPE_SUBTITLE
                         if matches!(
                             params.codec_id,
                             AV_CODEC_ID_SUBRIP
                                 | AV_CODEC_ID_HDMV_PGS_SUBTITLE
+                                | AV_CODEC_ID_DVD_SUBTITLE
                                 | AV_CODEC_ID_ASS
                                 | AV_CODEC_ID_SSA
                                 | AV_CODEC_ID_WEBVTT
@@ -188,6 +208,7 @@ impl Decoder {
                     language,
                     charset: None,
                     external: None,
+                    download: None,
                     audio_format: (params.codec_type == AVMEDIA_TYPE_AUDIO).then(|| {
                         format!(
                             "{} Hz · {} ch",
@@ -203,14 +224,26 @@ impl Decoder {
             };
             for i in 0..input.nb_chapters {
                 let chapter = &**input.chapters.add(i as usize);
-                let us =
-                    av_rescale_q(chapter.start, chapter.time_base, MICROS).saturating_sub(origin);
+                let timestamp = |pts| {
+                    let us = av_rescale_q(pts, chapter.time_base, MICROS).saturating_sub(origin);
+                    Duration::from_micros(us.max(0) as u64)
+                };
+                let start = timestamp(chapter.start);
                 tracks.chapters.push(Chapter {
-                    start: Duration::from_micros(us.max(0) as u64),
+                    start,
+                    end: (chapter.end != i64::MIN)
+                        .then(|| timestamp(chapter.end))
+                        .filter(|&end| end > start),
                     title: tag(chapter.metadata, c"title")
                         .unwrap_or_else(|| format!("Chapter {}", i + 1)),
                 });
             }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !tracks.has_video
+            && let Some(cover) = &tracks.cover
+        {
+            tracks.artwork = artwork_png(cover).ok();
         }
         tracks.chapters.sort_by_key(|c| c.start);
         tracks.chapters.dedup_by_key(|c| c.start);
@@ -262,10 +295,24 @@ impl Tracks {
             .collect()
     }
 
+    /// Chapters are sorted and deduplicated on import. Respect explicit gaps
+    /// and never let a malformed end run into the next chapter.
+    pub(crate) fn chapter_range(
+        &self,
+        index: usize,
+        duration: Option<Duration>,
+    ) -> Option<(Duration, Duration)> {
+        let chapter = self.chapters.get(index)?;
+        let next = self.chapters.get(index + 1).map(|c| c.start);
+        let end = [chapter.end, next, duration].into_iter().flatten().min()?;
+        (chapter.start < end).then_some((chapter.start, end))
+    }
+
     pub(crate) fn chapter_at(&self, at: Duration) -> Option<usize> {
         self.chapters
             .partition_point(|c| c.start <= at)
             .checked_sub(1)
+            .filter(|&i| self.chapters[i].end.is_none_or(|end| at < end))
     }
 
     pub(crate) fn chapter_target(&self, at: Duration, forward: bool) -> Option<usize> {
@@ -275,11 +322,20 @@ impl Tracks {
         } else {
             // At chapter one, Previous can restart it but never opens another file.
             let current = next.checked_sub(1)?;
-            (current > 0 || at > self.chapters[0].start).then_some(current.saturating_sub(1))
+            if self.chapters[current].end.is_some_and(|end| at >= end) {
+                // Between chapters, Previous selects the one just finished.
+                Some(current)
+            } else {
+                (current > 0 || at > self.chapters[0].start).then_some(current.saturating_sub(1))
+            }
         }
     }
 
-    pub(crate) fn attach(&mut self, file: &std::path::Path) -> Result<usize, String> {
+    pub(super) fn attach_with_language(
+        &mut self,
+        file: &std::path::Path,
+        language: Option<Language>,
+    ) -> Result<usize, String> {
         let source =
             CString::new(file.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
         if let Some(existing) = self
@@ -289,11 +345,27 @@ impl Tracks {
         {
             return Ok(existing);
         }
+        let local = Source::local(&source);
+        if local.is_vobsub() {
+            let mut tracks = Decoder::vobsub(local)?.tracks().subtitles;
+            if tracks.is_empty() {
+                return Err("No subtitles in VobSub index".into());
+            }
+            let first = self.subtitles.len();
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            for track in &mut tracks {
+                track.external = Some(source.clone());
+                track.language = track.language.or(language);
+                track.label = format!("{} · {name}", track.label);
+            }
+            self.subtitles.extend(tracks);
+            return Ok(first);
+        }
         self.subtitles.push(Track {
             index: -1,
             stream: -1,
             disposition: 0,
-            language: None,
+            language,
             label: file
                 .file_name()
                 .unwrap_or_default()
@@ -301,6 +373,7 @@ impl Tracks {
                 .into_owned(),
             charset: None,
             external: Some(source),
+            download: None,
             audio_format: None,
         });
         Ok(self.subtitles.len() - 1)
@@ -316,8 +389,26 @@ fn chapter_navigation_handles_lead_in_boundaries_and_end() {
         .map(|n| Chapter {
             title: "Same title".into(),
             start: at(n),
+            end: None,
         })
         .to_vec();
+    assert_eq!(tracks.chapter_range(0, None), Some((at(2), at(5))));
+    tracks.chapters[0].end = Some(at(4));
+    assert_eq!(tracks.chapter_range(0, None), Some((at(2), at(4))));
+    tracks.chapters[1].end = Some(at(14));
+    assert_eq!(tracks.chapter_range(1, None), Some((at(5), at(11))));
+    assert_eq!(tracks.chapter_range(2, None), None);
+    assert_eq!(tracks.chapter_range(2, Some(at(11))), None);
+    assert_eq!(
+        tracks.chapter_range(2, Some(at(15))),
+        Some((at(11), at(15)))
+    );
+    assert_eq!(tracks.chapter_at(at(4)), None);
+    assert_eq!(tracks.chapter_target(at(4), true), Some(1));
+    tracks.chapters[1].end = Some(at(9));
+    assert_eq!(tracks.chapter_at(at(10)), None);
+    assert_eq!(tracks.chapter_target(at(10), false), Some(1));
+    assert_eq!(tracks.chapter_target(at(10), true), Some(2));
     assert_eq!(tracks.chapter_at(at(1)), None);
     assert_eq!(tracks.chapter_target(at(1), true), Some(0));
     assert_eq!(tracks.chapter_target(at(1), false), None);
@@ -328,4 +419,20 @@ fn chapter_navigation_handles_lead_in_boundaries_and_end() {
     assert_eq!(tracks.chapter_target(at(5), true), Some(2));
     assert_eq!(tracks.chapter_target(at(12), true), None);
     assert_eq!(tracks.chapter_target(at(12), false), Some(1));
+}
+
+// Encode the bounded, decoded cover on the decoder thread. Don't publish raw
+// attachments (which can include location data) or encode on a UI callback.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn artwork_png(image: &plico::Bitmap) -> Result<std::sync::Arc<[u8]>, png::EncodingError> {
+    let [w, h] = image.dimensions();
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(image.pixels())?;
+    writer.finish()?;
+    Ok(bytes.into())
 }

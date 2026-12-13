@@ -11,22 +11,28 @@ pub(crate) struct RetryPoint {
 pub(crate) struct Retry {
     audio: Option<Track>,
     subtitles: [Option<Track>; 2],
-    external_audio: Vec<Track>,
+    pub soundtracks: Option<Soundtracks>,
     external_subs: Vec<Track>,
-    pub delays: [i32; 2],
-    pub audio_delay: i32,
+    pub timings: [crate::subtitles::Timing; 2],
     pub geometry: VideoSettings,
+    pub angle: Option<VideoChoice>,
     region: Loop,
 }
 
 impl Playback {
     pub(crate) fn retry_point(&self) -> Option<RetryPoint> {
+        self.checkpoint(false)
+    }
+    pub(crate) fn stream_checkpoint(&self) -> Option<RetryPoint> {
         self.io.as_ref()?;
+        self.checkpoint(true)
+    }
+    fn checkpoint(&self, allow_active: bool) -> Option<RetryPoint> {
         let events = self.events.lock().unwrap();
         let s = &events.snapshot;
         let playing = if s.state == State::Failed {
             s.resume_after_failure
-        } else if s.buffering {
+        } else if allow_active || (self.io.is_some() && s.buffering) {
             s.wants_playback
         } else {
             return None;
@@ -57,26 +63,17 @@ fn external(tracks: &[Track]) -> Vec<Track> {
         .collect()
 }
 
-// Stream indices are scoped to an input. Resolve metadata first, using the
-// previous stream number only to break ties between equivalent descriptions.
 fn locate(saved: &Track, tracks: &[Track]) -> Option<usize> {
-    let mut matches = tracks.iter().enumerate().filter(|(_, t)| {
+    super::track_match::resolve(tracks, saved.stream, &|t| {
         t.external == saved.external
             && t.language == saved.language
             && t.label == saved.label
             && t.audio_format == saved.audio_format
-    });
-    let (first, track) = matches.next()?;
-    if track.stream == saved.stream || matches.clone().next().is_none() {
-        return Some(first);
-    }
-    matches
-        .find(|(_, t)| t.stream == saved.stream)
-        .map(|(i, _)| i)
+    })
 }
 
 impl Retry {
-    fn capture(s: &Snapshot) -> Self {
+    pub(crate) fn capture(s: &Snapshot) -> Self {
         let lanes = [&s.primary, &s.secondary];
         Self {
             audio: s
@@ -87,29 +84,26 @@ impl Retry {
                 .cloned(),
             subtitles: lanes
                 .map(|lane| lane.track.and_then(|i| s.tracks.subtitles.get(i)).cloned()),
-            external_audio: external(&s.tracks.audio),
+            soundtracks: Soundtracks::capture(s),
             external_subs: external(&s.tracks.subtitles),
-            delays: lanes.map(|lane| lane.delay_ms),
-            audio_delay: s.audio_delay_ms,
+            timings: lanes.map(|lane| lane.timing),
             geometry: s.geometry,
+            angle: VideoChoice::capture(&s.tracks),
             region: s.region,
         }
     }
 
-    pub fn restore_files(&self, tracks: &mut Tracks, seekable: bool) {
-        if seekable && tracks.has_video {
-            tracks.audio.extend_from_slice(&self.external_audio);
-        }
+    pub fn restore_files(&self, tracks: &mut Tracks) {
         tracks.subtitles.extend_from_slice(&self.external_subs);
     }
 
-    pub fn audio(&self, tracks: &Tracks, fallback: Option<i32>) -> Option<i32> {
+    // An unmatched selection falls back to language preferences without
+    // applying the former track's delay. External files are probed afresh.
+    pub fn audio(&self, tracks: &Tracks) -> Option<Option<i32>> {
         match &self.audio {
-            None if tracks.has_video => None,
-            Some(saved) => locate(saved, &tracks.audio)
-                .map(|i| tracks.audio[i].index)
-                .or(fallback),
-            None => fallback,
+            None if tracks.has_video => Some(None),
+            Some(saved) => locate(saved, &tracks.audio).map(|i| Some(tracks.audio[i].index)),
+            None => None,
         }
     }
 
@@ -141,7 +135,7 @@ mod tests {
             region: Loop::Range(Duration::from_secs(1), Duration::from_secs(3)),
             ..Default::default()
         });
-        assert_eq!(saved.audio(&tracks, Some(2)), None);
+        assert_eq!(saved.audio(&tracks), Some(None));
         assert_eq!(saved.subtitle(Lane::Primary, &tracks), None);
         assert!(matches!(saved.region(false, None), Loop::Off));
         assert!(matches!(
@@ -153,6 +147,6 @@ mod tests {
             Loop::Range(..)
         ));
         // An audio-only replacement still needs a playable stream.
-        assert_eq!(saved.audio(&Tracks::default(), Some(2)), Some(2));
+        assert_eq!(saved.audio(&Tracks::default()), None);
     }
 }

@@ -22,7 +22,9 @@ ffmpeg -loglevel error -f lavfi -i sine=frequency=440:duration=4 \
 ffmpeg -loglevel error -f lavfi -i testsrc2=size=320x180:rate=24:duration=2 \
     -c:v libx264 -preset ultrafast "$work/clip.mp4"
 ffmpeg -loglevel error -f lavfi -i sine=frequency=880:duration=2 -c:a flac "$work/plain.flac"
+bazel run //:check -- split_web_playback -- --ignored --nocapture
 printf '[00:00.00]First line\n[00:01.90]Second line\n' >"$work/song.lrc"
+bazel run //:check -- music_pause_on_open -- --ignored --nocapture
 bazel run //:check -- music_mixed_queue -- --ignored --nocapture
 ffmpeg -loglevel error -f lavfi -i "aevalsrc=0.3*sin(2*PI*440*t)*not(between(t\\,0.1\\,0.99999)):s=48000:d=3" -c:a pcm_s16le "$work/sync.wav"
 bazel run //:check -- audio_delay_moves -- --ignored --nocapture
@@ -38,18 +40,30 @@ ffmpeg -loglevel error -f lavfi -i sine=frequency=440:duration=3 \
     -disposition:a:0 default -disposition:a:1 0 -c:a flac "$work/english-first.mka"
 ffmpeg -loglevel error -i "$work/english-first.mka" -map 0:a:1 -map 0:a:0 \
     -c copy "$work/japanese-first.mka"
+printf '1\n00:00:00,000 --> 00:00:02,000\nLine one\n' > "$work/episode.srt"
+ffmpeg -loglevel error -i "$work/clip.mp4" -i "$work/english-first.mka" -i "$work/episode.srt" \
+    -map 0:v -map 1:a -map 2:s -map 2:s -metadata:s:s:0 language=zho \
+    -metadata:s:s:1 language=eng -c copy "$work/episode1.mkv"
+ffmpeg -loglevel error -i "$work/episode1.mkv" -map 0:v -map 0:a:1 -map 0:a:0 \
+    -map 0:s:1 -map 0:s:0 -c copy "$work/episode2.mkv"
+bazel run //:check -- queue_languages_ -- --ignored --nocapture
 bazel run //:check -- preferred_audio_follows -- --ignored --nocapture
 ffmpeg -loglevel error -f lavfi -i sine=frequency=660:duration=0.25 "$work/short.wav"
-bazel run //:check -- external_audio_switch_and_seek -- --ignored --nocapture
+bazel run //:check -- external_audio_ -- --ignored --nocapture
 ffmpeg -loglevel error -f lavfi -i testsrc2=size=480x270:rate=24:duration=12 \
     -f lavfi -i sine=frequency=440:duration=12 -f lavfi -i sine=frequency=880:duration=12 \
     -map 0:v -map 1:a -map 2:a -metadata:s:a:0 language=eng -metadata:s:a:1 language=jpn \
     -c:v libx264 -preset ultrafast -g 24 -c:a aac -movflags +faststart "$work/first.mp4"
 export PLICO_TEST_AUDIO="$work/first.mp4"
+bazel run //:check -- video_hold_with_audio -- --ignored --nocapture
 ffmpeg -loglevel error -f lavfi -i testsrc2=s=480x270:r=120:d=3 -i "$work/sync.wav" \
     -c:v libx264 -preset ultrafast -g 120 -c:a aac "$work/pacing.mp4"
 PLICO_TEST_AUDIO_CLOCK=1 PLICO_TEST_PACING="$work/pacing.mp4" \
     bazel run //:check -- high_rate_frame_pacing -- --ignored --nocapture
+ffmpeg -loglevel error -f lavfi -i testsrc2=s=320x240:r=25:d=3 -i "$work/sync.wav" \
+    -c:v mpeg2video -flags +ildct+ilme -top 1 -c:a pcm_s16le -t 3 "$work/fields.mkv"
+PLICO_TEST_AUDIO_CLOCK=1 PLICO_TEST_PACING="$work/fields.mkv" \
+    bazel run //:check -- interlaced_audio_pacing -- --ignored --nocapture
 bazel run //:check -- cpal_speed_clock_after_seek -- --ignored --nocapture
 ffmpeg -loglevel error -i "$work/first.mp4" -map 0:v -map 0:a:1 -map 0:a:0 \
     -c copy -movflags +faststart "$work/second.mp4"

@@ -3,7 +3,9 @@
 use super::*;
 use std::sync::Arc;
 mod activity;
+mod subtitle;
 pub(crate) use activity::StreamIo;
+pub(crate) use subtitle::download_subtitle;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Source<'a> {
@@ -12,12 +14,51 @@ pub(crate) struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
+    pub(super) fn is_vobsub(self) -> bool {
+        self.io.is_none()
+            && self
+                .path
+                .to_bytes()
+                .last_chunk::<4>()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(b".idx"))
+    }
+
     pub fn local(path: &'a CStr) -> Self {
         Self { path, io: None }
     }
 }
 
 const READ_TIMEOUT_US: &CStr = c"10000000";
+
+// FFmpeg's OpenSSL backend can enable peer verification without
+// loading the distro trust bundle. Apply it to nested HLS requests too.
+fn network_options() -> impl Iterator<Item = (&'static CStr, &'static CStr)> {
+    let common = [(c"tls_verify", c"1"), (c"rw_timeout", READ_TIMEOUT_US)].into_iter();
+    #[cfg(target_os = "linux")]
+    let common = common.chain({
+        static ROOTS: std::sync::OnceLock<Option<std::ffi::CString>> = std::sync::OnceLock::new();
+        ROOTS
+            .get_or_init(|| {
+                let path = std::env::var_os("SSL_CERT_FILE")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        [
+                            "/etc/ssl/certs/ca-certificates.crt",
+                            "/etc/pki/tls/certs/ca-bundle.crt",
+                            "/etc/ssl/cert.pem",
+                            "/etc/ssl/ca-bundle.pem",
+                        ]
+                        .into_iter()
+                        .map(std::path::PathBuf::from)
+                        .find(|p| p.is_file())
+                    })?;
+                std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()
+            })
+            .as_deref()
+            .map(|p| (c"ca_file", p))
+    });
+    common
+}
 
 type Open = unsafe extern "C" fn(
     *mut AVFormatContext,
@@ -66,7 +107,7 @@ unsafe extern "C" fn open_url(
     };
     // SAFETY: either FFmpeg or temporary owns the mutable dictionary.
     unsafe {
-        for (key, value) in [(c"tls_verify", c"1"), (c"rw_timeout", READ_TIMEOUT_US)] {
+        for (key, value) in network_options() {
             let result = av_dict_set(opts, key.as_ptr(), value.as_ptr(), 0);
             if result < 0 {
                 return result;
@@ -117,7 +158,53 @@ impl Decoder {
     }
 
     pub(super) fn open_source(&mut self, source: Source<'_>) -> Result<(), String> {
+        self.open_input(source, None)
+    }
+
+    pub(super) fn vobsub(source: Source<'_>) -> Result<Self, String> {
+        if !source.is_vobsub()
+            || !super::captions::local_path(source.path).is_some_and(crate::ffmpeg::vobsub_pair)
+        {
+            return Err("VobSub requires matching .idx and .sub files".into());
+        }
+        let mut stream = Self::empty();
+        stream.open_input(source, Some(c"vobsub,mpeg"))?;
+        Ok(stream)
+    }
+
+    pub(super) fn text_subtitle(source: Source<'_>) -> Result<Self, String> {
+        let mut stream = Self::empty();
+        stream.open_input(source, Some(c"srt,ass,webvtt"))?;
+        Ok(stream)
+    }
+
+    pub(super) fn auxiliary_input(source: Source<'_>) -> Result<Self, String> {
+        let mut stream = Self::empty();
+        // A preview or subtitle scan reads one finite resource, never a manifest or live input.
+        stream.open_input(source, Some(c"matroska,webm,mov,mp4,m4a,3gp,3g2,mj2"))?;
+        Ok(stream)
+    }
+
+    fn open_input(&mut self, source: Source<'_>, formats: Option<&CStr>) -> Result<(), String> {
+        self.open_header(source, formats)?;
+        // SAFETY: open_header returned an owned, open input.
+        unsafe { check(avformat_find_stream_info(self.input, null_mut()))? };
+        Ok(())
+    }
+
+    pub(super) fn font_attachments(path: &CStr) -> Result<Self, String> {
+        // Matroska exposes attachments in its header. Skip codec probing and
+        // never move the playback demuxer's read cursor for a sidecar.
+        let mut stream = Self::empty();
+        stream.open_header(Source::local(path), Some(c"matroska,webm"))?;
+        Ok(stream)
+    }
+
+    fn open_header(&mut self, source: Source<'_>, formats: Option<&CStr>) -> Result<(), String> {
         let mut options = Options::default();
+        if let Some(formats) = formats {
+            options.set(c"format_whitelist", formats)?;
+        }
         let _operation = source.io.map(|io| io.begin());
         if let Some(io) = source.io {
             let protocols = if source.path.to_bytes().starts_with(b"https://") {
@@ -127,6 +214,22 @@ impl Decoder {
             };
             options.set(c"protocol_whitelist", protocols)?;
             options.set(c"rw_timeout", READ_TIMEOUT_US)?;
+            if source
+                .path
+                .to_str()
+                .ok()
+                .and_then(|s| url::Url::parse(s).ok())
+                .is_some_and(|url| {
+                    url.scheme() == "https"
+                        && url.domain().is_some_and(|host| {
+                            host.ends_with(".bilivideo.com") || host.ends_with(".bilivideo.cn")
+                        })
+                })
+            {
+                // Never forward cookies, arbitrary extractor headers or page queries.
+                options.set(c"referer", c"https://www.bilibili.com/")?;
+                options.set(c"user_agent", c"PlicoPlayer/0.1")?;
+            }
             // SAFETY: Format context is exclusively owned here. FFmpeg frees
             // it and nulls the pointer on failure. The callback holds no lock.
             unsafe {
@@ -156,7 +259,6 @@ impl Decoder {
                 null(),
                 &mut options.0,
             ))?;
-            check(avformat_find_stream_info(self.input, null_mut()))?;
         }
         Ok(())
     }

@@ -1,5 +1,5 @@
 //! Freeze the full index and offset when the save dialog opens.
-use super::{Arc, Cue, shifted};
+use super::{Arc, Cue, Timing};
 use std::{
     io::{BufWriter, Write},
     path::Path,
@@ -7,7 +7,7 @@ use std::{
 
 pub(in crate::view) struct Srt {
     pub(super) cues: Arc<Vec<Cue>>,
-    pub(super) delay: i32,
+    pub(super) timing: Timing,
 }
 
 fn timestamp(ms: u128) -> String {
@@ -22,23 +22,7 @@ fn timestamp(ms: u128) -> String {
 
 impl Srt {
     pub(in crate::view) fn save(self, path: &Path) -> Result<(), String> {
-        let path = if path.extension().is_none() {
-            path.with_extension("srt")
-        } else if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
-        {
-            path.to_owned()
-        } else {
-            return Err("Choose a new .srt file".into());
-        };
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or("Invalid destination")?)
-            .map_err(|e| e.to_string())?;
-        self.write(BufWriter::new(&mut file))
-            .map_err(|e| e.to_string())?;
-        file.persist_noclobber(path)
-            .map_err(|e| format!("Could not save subtitles to a new file: {}", e.error))?;
-        Ok(())
+        crate::view::capture::write_subtitle(path, "srt", |out| self.write(BufWriter::new(out)))
     }
 
     fn write(&self, mut out: impl Write) -> std::io::Result<()> {
@@ -49,8 +33,8 @@ impl Srt {
                     "Picture subtitles cannot be saved as text",
                 ));
             }
-            let start = shifted(cue.start, self.delay).as_millis();
-            let end = shifted(cue.end, self.delay).as_millis();
+            let start = self.timing.media(cue.start).as_millis();
+            let end = self.timing.media(cue.end).as_millis();
             if end <= start || cue.text.trim().is_empty() {
                 continue;
             }
@@ -93,7 +77,7 @@ mod tests {
         let mut view = PlayerView::default();
         view.path = Some("movie.mp4".into());
         let track = Srt {
-            delay: -1250,
+            timing: Timing::default().adjusted(Some(-1250)),
             cues: Arc::new(vec![
                 cue(100, 1200, "removed"),
                 cue(500, 3000, "First\n字幕"),
@@ -129,7 +113,7 @@ mod tests {
         let path = dir.path().join("original.srt");
         std::fs::write(&path, "original").unwrap();
         let track = |line| Srt {
-            delay: 500,
+            timing: Timing::default().adjusted(Some(500)),
             cues: Arc::new(vec![line]),
         };
         assert!(track(cue(0, 1000, "new")).save(&path).is_err());

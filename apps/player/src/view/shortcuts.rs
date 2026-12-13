@@ -13,6 +13,7 @@ pub(super) enum Command {
     Folder,
     Url,
     Clipboard,
+    File(location::Operation),
     Save,
     Settings,
     Recent,
@@ -28,6 +29,8 @@ pub(super) enum Command {
     Skip(bool),
     Info,
     Equalizer,
+    Danmaku,
+    ToggleDanmaku,
     Tracks,
     Volume(bool),
     Bookmark,
@@ -35,17 +38,22 @@ pub(super) enum Command {
     Transcript,
     Cue(bool),
     AudioDelay(i32),
+    SubtitleSize(i8),
     SubtitleDelay(i32),
     Zoom(i32),
     Video,
     Rotate,
     Capture(bool),
+    CopyFrame(bool),
     Chapter(bool),
+    LoopChapter,
+    Chapters,
     Frame(bool),
     Loop,
     Rate(bool),
     Normal,
     Subtitle,
+    SecondarySubtitle,
     ToggleSubtitles,
     Soundtrack,
     Audio,
@@ -54,7 +62,12 @@ pub(super) enum Command {
     Stop,
     Mute,
     Seek(bool),
+    Retrace(bool),
+    SeekPercent(u8),
     Jump,
+    EditLoop,
+    CopyTime,
+    CopySubtitle,
 }
 
 const fn key(name: &'static str) -> Shortcut {
@@ -78,7 +91,21 @@ const GROUPS: &[(&str, &[Binding])] = &[
                 &[key("ArrowLeft").repeating()],
             ),
             Binding("Seek forward", Seek(true), &[key("ArrowRight").repeating()]),
+            Binding(
+                "Go back in video",
+                Retrace(false),
+                &[Shortcut::new("ArrowLeft", Modifiers::ALT)],
+            ),
+            Binding(
+                "Go forward in video",
+                Retrace(true),
+                &[Shortcut::new("ArrowRight", Modifiers::ALT)],
+            ),
             Binding("Jump to time", Jump, &[ctrl("j")]),
+            Binding("Copy playback time", CopyTime, &[ctrl("j").shift()]),
+            Binding("Edit A–B loop", EditLoop, &[ctrl("l")]),
+            Binding("Loop current chapter", LoopChapter, &[key("l").shift()]),
+            Binding("Search chapters", Chapters, &[ctrl("g")]),
             Binding("Previous chapter", Chapter(false), &[ctrl("ArrowLeft")]),
             Binding("Next chapter", Chapter(true), &[ctrl("ArrowRight")]),
             Binding("Previous frame", Frame(false), &[key(",")]),
@@ -92,12 +119,36 @@ const GROUPS: &[(&str, &[Binding])] = &[
         ],
     ),
     (
+        "Jump by percentage",
+        &[
+            Binding("Jump to 10%", SeekPercent(10), &[key("1")]),
+            Binding("Jump to 20%", SeekPercent(20), &[key("2")]),
+            Binding("Jump to 30%", SeekPercent(30), &[key("3")]),
+            Binding("Jump to 40%", SeekPercent(40), &[key("4")]),
+            Binding("Jump to 50%", SeekPercent(50), &[key("5")]),
+            Binding("Jump to 60%", SeekPercent(60), &[key("6")]),
+            Binding("Jump to 70%", SeekPercent(70), &[key("7")]),
+            Binding("Jump to 80%", SeekPercent(80), &[key("8")]),
+            Binding("Jump to 90%", SeekPercent(90), &[key("9")]),
+        ],
+    ),
+    (
         "Files and playlist",
         &[
             Binding("Open file or playlist", Open, &[ctrl("o")]),
             Binding("Open folder", Folder, &[ctrl("o").shift()]),
             Binding("Open URL", Url, &[ctrl("u")]),
             Binding("Open from clipboard", Clipboard, &[ctrl("v")]),
+            Binding(
+                location::REVEAL,
+                File(location::Operation::Reveal),
+                &[ctrl("r").shift()],
+            ),
+            Binding(
+                location::COPY,
+                File(location::Operation::Copy),
+                &[ctrl("c").shift()],
+            ),
             Binding("Recent files", Recent, &[key("h")]),
             Binding("Playlist", Playlist, &[key("p")]),
             Binding("Search playlist", SearchPlaylist, &[ctrl("f").shift()]),
@@ -117,6 +168,8 @@ const GROUPS: &[(&str, &[Binding])] = &[
                 &[key("ArrowDown").repeating()],
             ),
             Binding("Mute or unmute", Mute, &[key("m")]),
+            Binding("Bilibili danmaku", Danmaku, &[ctrl("d")]),
+            Binding("Toggle danmaku", ToggleDanmaku, &[key("d")]),
             Binding("Tracks and chapters", Tracks, &[key("t")]),
             Binding("Audio effects", Equalizer, &[key("e")]),
             Binding("Cycle audio tracks", Audio, &[key("a")]),
@@ -128,11 +181,33 @@ const GROUPS: &[(&str, &[Binding])] = &[
             ),
             Binding("Delay audio 50 ms", AudioDelay(50), &[key("k").repeating()]),
             Binding("Cycle subtitles", Subtitle, &[key("s")]),
+            Binding("Cycle secondary subtitles", SecondarySubtitle, &[key("g")]),
             Binding(
                 "Show or hide subtitles",
                 ToggleSubtitles,
                 &[key("s").shift()],
             ),
+            Binding(
+                "Copy visible subtitle text",
+                CopySubtitle,
+                &[ctrl("y").shift()],
+            ),
+            Binding(
+                "Smaller subtitles",
+                SubtitleSize(-1),
+                &[key("-").repeating()],
+            ),
+            Binding(
+                "Larger subtitles",
+                SubtitleSize(1),
+                &[
+                    key("=").repeating(),
+                    key("+").repeating(),
+                    key("+").shift().repeating(),
+                    key("=").shift().repeating(),
+                ],
+            ),
+            Binding("Reset subtitle size", SubtitleSize(0), &[key("\\")]),
             Binding("Search subtitles", Transcript, &[ctrl("f")]),
             Binding("Previous subtitle", Cue(false), &[key("ArrowLeft").shift()]),
             Binding("Next subtitle", Cue(true), &[key("ArrowRight").shift()]),
@@ -177,6 +252,8 @@ const GROUPS: &[(&str, &[Binding])] = &[
             ),
             Binding("Zoom out", Zoom(-1), &[ctrl("-").repeating()]),
             Binding("Reset zoom and pan", Zoom(0), &[ctrl("0")]),
+            Binding("Copy frame", CopyFrame(false), &[key("y")]),
+            Binding("Copy with subtitles", CopyFrame(true), &[key("y").shift()]),
             Binding("Save frame", Capture(false), &[key("c")]),
             Binding("Save with subtitles", Capture(true), &[key("c").shift()]),
         ],
@@ -223,11 +300,22 @@ impl PlayerView {
             Open => Action::Choose(Picker::Open),
             Clipboard => Action::Choose(Picker::Clipboard),
             Folder => Action::Choose(Picker::Folder),
+            File(op) => {
+                let Some(file) = self.current_local() else {
+                    return false;
+                };
+                Action::File(op, file.to_owned())
+            }
             Url => Action::Url,
             Save if loaded => Action::Choose(Picker::SaveList),
             Settings => Action::Panel(Panel::Settings),
             Recent => Action::Panel(Panel::Recent),
             Close if self.panel == Some(Panel::Bookmarks) && self.bookmarks.cancel_edit() => {
+                return true;
+            }
+            Close
+                if self.panel == Some(Panel::Playlist) && self.list.selection.take().is_some() =>
+            {
                 return true;
             }
             Close if self.panel.is_some() => {
@@ -252,6 +340,8 @@ impl PlayerView {
                 Action::AlwaysOnTop
             }
             Jump => Action::Jump,
+            EditLoop => Action::EditLoop,
+            CopyTime => Action::CopyTime,
             SearchPlaylist if loaded => {
                 self.panel = Some(Panel::Playlist);
                 self.list.focus_search = true;
@@ -301,10 +391,26 @@ impl PlayerView {
         now: Duration,
     ) -> Option<Action> {
         Some(match command {
+            Danmaku if state.tracks.has_video => Action::Panel(Panel::Danmaku),
+            ToggleDanmaku if state.tracks.has_video => Action::ToggleDanmaku,
+            CopySubtitle => {
+                let lines = [Lane::Primary, Lane::Secondary]
+                    .into_iter()
+                    .filter(|&lane| self.visibility.shows(lane))
+                    .filter_map(|lane| state.subtitle(lane).caption.as_deref())
+                    .collect::<Vec<_>>();
+                Action::CopySubtitle(lines.join("\n"), now)
+            }
             Toggle => Action::Toggle,
             SetPlaying(playing) => Action::SetPlaying(playing),
             Stop => Action::Stop,
             Mute => Action::Mute,
+            Retrace(forward) if state.seekable => Action::Retrace(forward),
+            SeekPercent(percent) if jump::available(state) => {
+                let position = jump::fraction(state.duration?, u128::from(percent) * 1000);
+                self.notify(now, format!("{percent}% · {}", jump::timestamp(position)));
+                Action::Seek { position, now }
+            }
             Seek(forward) => return self.relative_seek(state, forward, now),
             Bookmark if self.bookmarks.available(state) => Action::Bookmark(now),
             Bookmarks if self.bookmarks.available(state) => Action::Panel(Panel::Bookmarks),
@@ -317,9 +423,29 @@ impl PlayerView {
                 self.notify(now, format!("Audio delay {ms:+} ms"));
                 Action::AudioDelay(Some(delta))
             }
+            SubtitleSize(step) if state.has_subtitles() => {
+                let mut styles = self.settings.caption_style;
+                let secondary = self.transcript.active(state) == Lane::Secondary;
+                let (style, label) = match &mut styles.secondary {
+                    Some(style) if secondary => (style, "Secondary subtitle"),
+                    _ => (&mut styles.primary, "Subtitle"),
+                };
+                let sizes = &tracks::SIZES;
+                let index = sizes.partition_point(|(scale, _)| *scale < style.scale);
+                style.scale = if step == 0 {
+                    tracks::Style::default().scale
+                } else {
+                    sizes[index
+                        .saturating_add_signed(step.into())
+                        .min(sizes.len() - 1)]
+                    .0
+                };
+                self.notify(now, format!("{label} size {}%", style.scale));
+                Action::CaptionStyle(styles)
+            }
             SubtitleDelay(delta) if state.has_subtitles() => {
                 let lane = self.transcript.active(state);
-                let ms = state.subtitle(lane).adjusted_delay(Some(delta));
+                let ms = state.subtitle(lane).timing.adjusted(Some(delta)).delay_ms;
                 let label = match lane {
                     Lane::Primary => "Subtitle",
                     Lane::Secondary => "Secondary subtitle",
@@ -343,8 +469,29 @@ impl PlayerView {
                 geometry.turns = (geometry.turns + 1) % 4;
                 Action::Tool(VideoTool::VideoSettings(geometry))
             }
-            Capture(true) => Action::CaptureSubtitles,
-            Capture(false) => Action::Capture,
+            CopyFrame(subs) => Action::CopyFrame(subs),
+            Capture(subs) => Action::QuickCapture(subs),
+            Chapters if state.seekable && !state.tracks.chapters.is_empty() => {
+                Action::Panel(Panel::Chapters)
+            }
+            LoopChapter => {
+                let at = self.timeline_position(state);
+                let index = state.tracks.chapter_at(at)?;
+                let (a, b) = state.tracks.chapter_range(index, state.duration)?;
+                if at >= b {
+                    return None;
+                }
+                let tool = controls::loop_tool(state, Some((a, b)))?;
+                self.notify(
+                    now,
+                    if matches!(tool, VideoTool::ClearLoop) {
+                        "Chapter loop off".into()
+                    } else {
+                        format!("Loop · {}", state.tracks.chapters[index].title)
+                    },
+                );
+                Action::Tool(tool)
+            }
             Chapter(forward) if state.seekable => {
                 let index = state
                     .tracks
@@ -385,15 +532,17 @@ impl PlayerView {
                 );
                 Action::Visibility(next)
             }
-            Subtitle if !state.tracks.subtitles.is_empty() => Action::CycleSubtitle,
+            Subtitle | SecondarySubtitle if !state.tracks.subtitles.is_empty() => {
+                let lane = if command == Subtitle {
+                    Lane::Primary
+                } else {
+                    Lane::Secondary
+                };
+                Action::Cycle(crate::playback::TrackCycle::Subtitle(lane))
+            }
             Soundtrack if state.seekable && state.tracks.has_video => Action::Choose(Picker::Audio),
             Audio if !state.tracks.audio.is_empty() => {
-                let list = &state.tracks.audio;
-                let next = list
-                    .iter()
-                    .position(|t| Some(t.index) == state.audio)
-                    .map_or(0, |i| (i + 1) % list.len());
-                Action::Audio(Some(list[next].index))
+                Action::Cycle(crate::playback::TrackCycle::Audio)
             }
             _ => return None,
         })

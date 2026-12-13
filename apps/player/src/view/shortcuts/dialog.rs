@@ -115,7 +115,11 @@ fn labels(map: &Keymap, binding: &'static Binding) -> String {
             break;
         }
     }
-    labels.join(" / ")
+    if labels.is_empty() {
+        "Unassigned".into()
+    } else {
+        labels.join(" / ")
+    }
 }
 
 // Mounted only while browsing. Returning from the editor remounts the

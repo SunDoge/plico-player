@@ -56,14 +56,46 @@ fn libplacebo_maps_hardware_frames_into_the_actual_plico_scene() {
         rgb[0] > 25 && rgb[0].abs_diff(rgb[1]) < 5 && rgb[1].abs_diff(rgb[2]) < 5,
         "{rgb:?}"
     );
+    let enhanced = crate::playback::VideoSettings {
+        anime4k: crate::playback::Anime4k::Light,
+        ..rotated
+    };
+    let surface = video
+        .render(previous.transform(enhanced), enhanced)
+        .unwrap();
+    let image = super::capture(&renderer.external_gpu_context(), &surface).unwrap();
+    assert!(video.using_wgsl());
+    assert_eq!(image.dimensions(), [1440, 2560]);
+    assert!(image.pixels()[(1280 * 1440 + 720) * 4] > 200);
     let resumed = video.next().unwrap().unwrap();
     assert_eq!(resumed.position(), second.position());
+    let next = video.render(resumed.transform(enhanced), enhanced).unwrap();
+    assert_eq!(surface.id(), next.id());
+    assert!(next.revision() > surface.revision());
+    let mut scene = Scene::new();
+    scene.draw_external_surface(next, Default::default(), 1.);
+    let pixels = renderer
+        .render_scene(&scene, [1440, 2560], [0., 0., 0., 1.], false)
+        .unwrap();
+    assert!(pixels[(1280 * 1440 + 720) * 4 + 1] > 200);
+    use crate::playback::Anime4k;
+    let mut previous_id = surface.id();
+    for anime4k in [Anime4k::Balanced, Anime4k::Quality, Anime4k::Light] {
+        let settings = crate::playback::VideoSettings { anime4k, ..rotated };
+        let changed = video.render(resumed.transform(settings), settings).unwrap();
+        assert!(video.using_wgsl());
+        assert_ne!(previous_id, changed.id());
+        previous_id = changed.id();
+        let image = super::capture(&renderer.external_gpu_context(), &changed).unwrap();
+        assert!(image.pixels()[(1280 * 1440 + 720) * 4 + 1] > 200);
+    }
     assert_color(
         &mut renderer,
         &mut video,
         resumed.transform(Default::default()),
         1,
     );
+    assert!(!video.using_wgsl());
     if let Some(path) = std::env::var_os("PLICO_TEST_PORTRAIT") {
         let path = CString::new(path.as_encoded_bytes()).unwrap();
         let mut portrait =
@@ -138,8 +170,16 @@ fn unsupported_codec_uses_software_playback() {
     let player = Playback::open(
         &path,
         Start {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             hardware_decode: true,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            keep_awake: Default::default(),
+            web_title: None,
+            web_audio: None,
+            geometry: Default::default(),
+            angle: None,
+            caption_setup: Default::default(),
+            soundtracks: None,
             attachments: Vec::new(),
             retry: None,
             output: None,
@@ -285,6 +325,7 @@ fn compare_frame(reference: &mut Option<plico::Bitmap>, image: &plico::Bitmap) {
 }
 
 pub(crate) fn verify_hdr(
+    hdr: bool,
     path: &std::ffi::CStr,
     check: impl FnOnce(&mut dyn FnMut(crate::playback::VideoSettings) -> plico::Bitmap),
 ) {
@@ -296,4 +337,75 @@ pub(crate) fn verify_hdr(
         let surface = video.render(frame.transform(settings), settings).unwrap();
         super::capture(&renderer.external_gpu_context(), &surface).unwrap()
     });
+    use crate::playback::Anime4k;
+    for anime4k in [Anime4k::Light, Anime4k::Balanced, Anime4k::Quality] {
+        let settings = crate::playback::VideoSettings {
+            anime4k,
+            ..Default::default()
+        };
+        let surface = video.render(frame.transform(settings), settings).unwrap();
+        assert_eq!(surface.dimensions(), [1280, 720]);
+        assert_eq!(video.using_wgsl(), !hdr);
+    }
+}
+
+#[test]
+#[ignore = "tools/test-fields.sh supplies an unmarked H.264 frame"]
+fn deinterlace_fields_unmarked_vulkan() {
+    use crate::playback::{Deinterlace, VideoSettings};
+    if std::env::var_os("PLICO_TEST_GPU").is_none() {
+        return;
+    }
+    let path = std::path::PathBuf::from(std::env::var_os("PLICO_TEST_FIELDS").unwrap())
+        .join("unmarked.mp4");
+    let renderer = renderer();
+    let mut video = SharedVideo::open(
+        renderer.external_gpu_context(),
+        &CString::new(path.as_os_str().as_encoded_bytes()).unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let frame = video.next().unwrap().unwrap();
+    for (deinterlace, expected) in [
+        (Deinterlace::Auto, [false, true]),
+        (Deinterlace::Top, [false, false]),
+        (Deinterlace::Bottom, [true, true]),
+        (Deinterlace::Off, [false, true]),
+    ] {
+        let settings = VideoSettings {
+            deinterlace,
+            ..Default::default()
+        };
+        let first = frame.first(deinterlace);
+        for (index, field) in std::iter::once(first).chain(first.following()).enumerate() {
+            let surface = video.render(field.transform(settings), settings).unwrap();
+            let image = super::capture(&renderer.external_gpu_context(), &surface).unwrap();
+            let rows = [120, 121].map(|y| image.pixels()[(320 * y + 160) * 4]);
+            assert_eq!(
+                rows.map(|r| r > 128),
+                expected.map(|light| light ^ (index == 1)),
+                "{rows:?}"
+            );
+        }
+    }
+    // Force field order for unmarked H.264. Interior frames should keep
+    // static lines for both phases even on the shared Vulkan path.
+    let settings = VideoSettings {
+        deinterlace: Deinterlace::Top,
+        adaptive_fields: true,
+        ..Default::default()
+    };
+    video.seek(Duration::ZERO).unwrap();
+    for n in 0..6 {
+        let first = video.next().unwrap().unwrap().first(settings.deinterlace);
+        for field in [first, first.following().unwrap()] {
+            let surface = video.render(field.transform(settings), settings).unwrap();
+            let image = super::capture(&renderer.external_gpu_context(), &surface).unwrap();
+            let rows = [120, 121].map(|y| image.pixels()[(320 * y + 160) * 4]);
+            if (1..5).contains(&n) {
+                assert!(rows[0] < 55 && rows[1] > 190, "frame {n}: {rows:?}");
+            }
+        }
+    }
+    assert!(video.next().unwrap().is_none());
 }

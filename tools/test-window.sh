@@ -4,8 +4,9 @@ set -euo pipefail
 if [[ ${1:-} != --session ]]; then
     if [[ -z ${PLICO_TEST_PLAYER:-} ]]; then
         bazel run //:cargo -- build --locked -p plico-player
+        PLICO_TEST_FILE_MANAGER=1 dbus-run-session --config-file="$PWD/tools/test-session.conf" -- bazel run //:check -- private_file_manager_reveals -- --ignored
     fi
-    exec timeout 35 xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash "$0" --session
+    exec timeout 65 xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash "$0" --session
 fi
 unset WAYLAND_DISPLAY
 export XDG_SESSION_TYPE=x11
@@ -24,10 +25,13 @@ ffmpeg -loglevel error -f lavfi -i testsrc2=s=800x450:r=24:d=15 \
     -an -c:v libx264 -preset ultrafast "$work/video.mp4"
 ffmpeg -loglevel error -f lavfi -i testsrc2=s=720x576:r=24:d=15 -vf setsar=16/15 \
     -an -c:v libx264 -preset ultrafast "$work/pal.mp4"
-"${PLICO_TEST_PLAYER:-${CARGO_TARGET_DIR:-target}/debug/plico-player}" "$work/video.mp4" "$work/pal.mp4" &
-pid=$!
-main=$(timeout 8 xdotool search --sync --onlyvisible --pid "$pid" | head -1)
-xdotool windowactivate --sync "$main"
+start_player() {
+    "${PLICO_TEST_PLAYER:-${CARGO_TARGET_DIR:-target}/debug/plico-player}" "$work/video.mp4" "$work/pal.mp4" &
+    pid=$!
+    main=$(timeout 8 xdotool search --sync --onlyvisible --pid "$pid" | head -1)
+    xdotool windowactivate --sync "$main"
+}
+start_player
 expect_state() {
     local state
     for _ in {1..60}; do
@@ -101,6 +105,17 @@ xdotool key Escape sleep .4 windowactivate --sync "$main"
 echo "Mini window rotation preserves manual size and main window geometry"
 
 if command -v xclip >/dev/null && command -v gdbus >/dev/null; then
+    xdotool key y
+    for _ in {1..60}; do
+        if xclip -selection clipboard -o -t image/png >"$work/frame.png" 2>/dev/null; then break; fi
+        sleep .05
+    done
+    size=$(ffprobe -v error -show_entries stream=width,height -of csv=p=0 "$work/frame.png")
+    echo "Clipboard frame size $size"
+    [[ $size == 768,576 ]]
+    xdotool key ctrl+shift+c sleep .3
+    [[ $(xclip -selection clipboard -o) == "$work/pal.mp4" ]]
+    echo "Clipboard contains current local file path"
     metadata() {
         gdbus call --session --dest "org.mpris.MediaPlayer2.plico_player.instance$pid" \
             --object-path /org/mpris/MediaPlayer2 --method org.freedesktop.DBus.Properties.Get \
@@ -121,3 +136,26 @@ if command -v xclip >/dev/null && command -v gdbus >/dev/null; then
     [[ $(metadata) == *pasted* ]]
     echo "Clipboard opens local URI outside the URL editor only"
 fi
+
+restart_with_policy() {
+    kill "$pid"
+    wait "$pid" || true
+    pid=
+    export PLICO_TEST_APP_DATA_ROOT="$work/$1"
+    mkdir -p "$PLICO_TEST_APP_DATA_ROOT/data"
+    printf '{"playback-v1":{"on_open":"%s"}}\n' "$1" >"$PLICO_TEST_APP_DATA_ROOT/data/preferences.json"
+    start_player
+}
+restart_with_policy Actual
+expect_size 800x450
+xdotool windowsize --sync "$main" 920 580 sleep .5
+expect_size 920x580
+xdotool key Page_Down
+expect_size 768x576
+restart_with_policy Fit
+expect_size 960x540
+restart_with_policy Fullscreen
+expect_state FULLSCREEN on
+xdotool key Escape sleep .4
+expect_state FULLSCREEN off
+echo "Window opening policies, manual resize and episode transition passed"

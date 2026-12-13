@@ -43,6 +43,11 @@ unsafe extern "C" {
     ) -> bool;
 }
 
+pub(crate) fn interlaced(decoder: &crate::ffmpeg::Decoder) -> bool {
+    // SAFETY: Only the decoder owns this frame and the query does not retain it.
+    unsafe { sys::pl_field_from_avframe(decoder.raw_frame()) != sys::pl_field_PL_FIELD_NONE }
+}
+
 // SAFETY: The C video backend keeps all handles and the AVFrame alive for this
 // call. backing points to four reusable textures on this GPU. Only the video
 // owner calls this function, so libplacebo renderer and GPU access are exclusive.
@@ -52,6 +57,8 @@ unsafe extern "C" fn plico_player_draw_frame(
     renderer: pl_renderer,
     target: pl_tex,
     decoded: *const c_void,
+    prev: *const pl_frame,
+    next: *const pl_frame,
     backing: *mut pl_tex,
     direct: bool,
     transform: &crate::native::Transform,
@@ -87,6 +94,24 @@ unsafe extern "C" fn plico_player_draw_frame(
         let image = source.assume_init_mut();
         // This already includes the frame or stream display matrix.
         image.rotation = transform.turns;
+        // Field parity refers to the decoded scanlines before crop and rotation.
+        use crate::playback::Deinterlace;
+        image.field = match transform.deinterlace {
+            Deinterlace::Auto => sys::pl_field_from_avframe(decoded),
+            Deinterlace::Off => sys::pl_field_PL_FIELD_NONE,
+            Deinterlace::Top => sys::pl_field_PL_FIELD_TOP,
+            Deinterlace::Bottom => sys::pl_field_PL_FIELD_BOTTOM,
+        };
+        image.prev = prev;
+        image.next = next;
+        image.first_field = image.field;
+        if transform.second_field {
+            image.field = match image.first_field {
+                sys::pl_field_PL_FIELD_TOP => sys::pl_field_PL_FIELD_BOTTOM,
+                sys::pl_field_PL_FIELD_BOTTOM => sys::pl_field_PL_FIELD_TOP,
+                _ => sys::pl_field_PL_FIELD_NONE,
+            };
+        }
         let crop = &mut image.crop;
         let [x, y] = transform.offset;
         let [inset_x, inset_y] = transform.inset;

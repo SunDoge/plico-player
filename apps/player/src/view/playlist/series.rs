@@ -225,12 +225,13 @@ impl PlayerView {
         {
             return false;
         }
-        let tracks = self.list.subtitles.remove(&0);
-        self.list.replace(queue.files);
+        // The sole original occurrence moves into the discovered series.
+        // Remap all of its overrides together, just as for a manual move.
+        self.list.files = queue.files;
+        self.list.filter.clear();
+        self.list
+            .remap_entries(|i| (i == 0).then_some(queue.current));
         self.list.choose(queue.current);
-        if let Some(tracks) = tracks {
-            self.list.subtitles.insert(queue.current, tracks);
-        }
         true
     }
 }

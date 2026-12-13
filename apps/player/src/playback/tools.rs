@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Aspect {
     #[default]
     Original,
@@ -24,7 +24,17 @@ impl Aspect {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub(crate) enum Deinterlace {
+    #[default]
+    Auto,
+    Off,
+    Top,
+    Bottom,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub(crate) enum ToneMap {
     #[default]
@@ -34,8 +44,21 @@ pub(crate) enum ToneMap {
     Hable = 3,
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub(crate) enum Anime4k {
+    #[default]
+    Off,
+    Light,
+    Balanced,
+    Quality,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct VideoSettings {
+    pub anime4k: Anime4k,
+    pub deinterlace: Deinterlace,
+    pub adaptive_fields: bool,
     pub tone_map: ToneMap,
     pub zoom: super::Zoom,
     pub aspect: Aspect,
@@ -47,8 +70,27 @@ pub(crate) struct VideoSettings {
     pub color: ColorControls,
 }
 
+impl VideoSettings {
+    pub fn valid(self) -> bool {
+        let c = self.color;
+        self.turns < 4
+            && self.zoom.valid()
+            && self.selection.valid()
+            && (-180..=180).contains(&c.hue)
+            && [
+                c.brightness,
+                c.contrast,
+                c.saturation,
+                c.gamma,
+                c.temperature,
+            ]
+            .into_iter()
+            .all(|v| (-100..=100).contains(&v))
+    }
+}
+
 /// Signed offsets from neutral, in percent except for hue (degrees).
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ColorControls {
     pub brightness: i16,
     pub contrast: i16,
@@ -82,5 +124,6 @@ pub(crate) enum VideoTool {
     Frame(bool),
     VideoSettings(VideoSettings),
     Mark,
+    LoopRange(Duration, Duration),
     ClearLoop,
 }

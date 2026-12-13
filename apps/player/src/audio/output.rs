@@ -6,18 +6,26 @@ pub(crate) type Devices = Vec<(Arc<cpal::DeviceId>, String)>;
 
 pub(crate) fn output_devices() -> Result<Devices, String> {
     let host = cpal::default_host();
-    let default = host.default_output_device().and_then(|d| d.id().ok());
     let mut devices = Devices::new();
     for device in host.output_devices().map_err(|e| e.to_string())? {
         let Ok(id) = device.id() else { continue };
-        if Some(&id) == default.as_ref() || devices.iter().any(|(key, _)| **key == id) {
+        if devices.iter().any(|(key, _)| **key == id) {
             continue;
         }
-        // ALSA advertises processing plug-ins and a discard sink as outputs.
+        // Keep physical devices even when currently the system default:
+        // pinning a CoreAudio UID must survive a change of default route.
+        // ALSA advertises a default alias, processing plug-ins and a discard sink.
         #[cfg(target_os = "linux")]
         if matches!(
             id.id(),
-            "null" | "lavrate" | "samplerate" | "speexrate" | "speex" | "upmix" | "vdownmix"
+            "default"
+                | "null"
+                | "lavrate"
+                | "samplerate"
+                | "speexrate"
+                | "speex"
+                | "upmix"
+                | "vdownmix"
         ) || id.id().starts_with("usbstream:")
         {
             continue;
@@ -90,6 +98,7 @@ pub(super) struct Endpoint {
 
 impl Endpoint {
     pub(super) fn open(id: &OutputId, preferred: Option<u32>) -> Result<Self, String> {
+        let mut startup = crate::startup::Startup::new();
         let host = cpal::default_host();
         let device = match id {
             Some(id) => host
@@ -99,6 +108,7 @@ impl Endpoint {
                 .default_output_device()
                 .ok_or("No audio output device")?,
         };
+        startup.mark("audio_device");
         let mut config = device.default_output_config().map_err(|e| e.to_string())?;
         if let Some(rate) = preferred.filter(|r| *r != config.sample_rate())
             && let Ok(ranges) = device.supported_output_configs()
@@ -111,9 +121,11 @@ impl Endpoint {
         {
             config = compatible;
         }
+        startup.mark("audio_config");
         let rate = config.sample_rate();
         let queue = Arc::new(Mutex::new(Queue::new(rate)));
         let (stream, failed) = Self::start_output(&device, config, &queue)?;
+        startup.mark("audio_stream");
         Ok(Self {
             stream,
             failed,
@@ -232,6 +244,8 @@ impl Audio {
             let mut old = self.queue.lock().unwrap();
             let mut new = next.queue.lock().unwrap();
             std::mem::swap(&mut *old, &mut *new);
+            // Presentation timestamps refer to the old device's output buffer.
+            new.anchors.clear();
         }
         self.queue = next.queue;
         self.output = Some(next.stream);

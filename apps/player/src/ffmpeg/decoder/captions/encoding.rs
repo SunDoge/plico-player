@@ -8,7 +8,6 @@ use std::{
     ffi::CString,
     fs::File,
     io::{Read, Write},
-    path::Path,
 };
 
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -52,15 +51,13 @@ fn decode(bytes: &[u8], charset: Charset) -> Result<Option<String>, String> {
 }
 
 pub(super) fn input(source: Source<'_>, index: i32, charset: Charset) -> Result<Decoder, String> {
+    if source.is_vobsub() {
+        return Decoder::vobsub(source);
+    }
     if index != -1 || source.io.is_some() {
         return Decoder::from_source(source);
     }
-    #[cfg(unix)]
-    let path = Path::new(
-        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(source.path.to_bytes()),
-    );
-    #[cfg(not(unix))]
-    let path = Path::new(source.path.to_str().map_err(|e| e.to_string())?);
+    let path = super::local_path(source.path).ok_or("Invalid subtitle path")?;
     let Some(ext) =
         crate::ffmpeg::subtitle_format(path).map(|i| crate::ffmpeg::SUBTITLE_EXTENSIONS[i])
     else {
@@ -96,7 +93,7 @@ pub(super) fn input(source: Source<'_>, index: i32, charset: Charset) -> Result<
     } else if let Some(text) = decoded {
         (text, ext)
     } else {
-        return Decoder::from_source(source);
+        return Decoder::text_subtitle(source);
     };
     // FFmpeg keeps its own open descriptor. Drop the private temporary name
     // immediately after opening and keep the original path in track metadata.
@@ -107,7 +104,7 @@ pub(super) fn input(source: Source<'_>, index: i32, charset: Charset) -> Result<
     file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     let name =
         CString::new(file.path().as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
-    Decoder::from_source(Source::local(&name))
+    Decoder::text_subtitle(Source::local(&name))
 }
 
 #[cfg(test)]
@@ -173,7 +170,7 @@ mod tests {
             assert_eq!(cues.len(), 2);
             assert_eq!(&*cues[0].text, line, "{}", encoding.name());
             let mut playback =
-                Captions::open(Source::local(&source), -1, None, Duration::ZERO).unwrap();
+                Captions::open(Source::local(&source), -1, None, Duration::ZERO, None).unwrap();
             for sec in [4, 1] {
                 let at = Duration::from_secs(sec);
                 playback.seek(at).unwrap();

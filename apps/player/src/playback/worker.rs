@@ -11,8 +11,9 @@ use crate::{
 };
 
 mod angle;
+mod history;
 mod pacing;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod power;
 mod sound;
 mod subtitles;
@@ -29,15 +30,19 @@ struct Session<'a> {
     render_context: crate::native::RenderContext,
     #[cfg(target_os = "linux")]
     remote: Option<crate::gpu::RemoteVideo>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     hardware_decode: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    keep_awake: super::KeepAwake,
     source: ffmpeg::Source<'a>,
     shared: Option<ffmpeg::SharedInput>,
+    web_audio: Option<std::ffi::CString>,
     stepped: bool,
     tracks: Arc<Tracks>,
-    audio_language: crate::language::Language,
+    languages: crate::language::Languages,
     captions: [subtitles::Reader; 2],
-    caption_style: crate::subtitles::Style,
+    subtitle_events: Option<std::sync::Weak<mpsc::Sender<Command>>>,
+    caption_style: crate::subtitles::Styles,
     audio_delay_ms: i32,
     speed: Speed,
     mix: crate::audio::Mix,
@@ -59,6 +64,7 @@ struct Session<'a> {
     raw_is_displayed: bool,
     geometry: VideoSettings,
     region: Loop,
+    history: history::History,
     eof: bool,
     ended: bool,
 }
@@ -71,10 +77,29 @@ pub(super) fn run(
     updates: &Mutex<Events>,
     #[cfg(target_os = "linux")] remote: Option<crate::gpu::RemoteVideo>,
 ) -> Result<(), String> {
+    let mut startup = crate::startup::Startup::new();
     let gain = start.gain;
-    let input = ffmpeg::Input::from_source(source)?;
+    let input = match ffmpeg::Input::from_source(source) {
+        Ok(input) => input,
+        Err(error) => {
+            super::fail(updates, error, true);
+            return Ok(());
+        }
+    };
+    startup.mark("probe");
     let mut tracks = input.tracks();
+    if let Some(title) = start.web_title {
+        tracks.title = Some(title);
+    }
     let (duration, seekable) = input.info();
+    let retry = start.retry.as_deref();
+    let geometry = retry.map_or(start.geometry, |r| r.geometry);
+    let position = if seekable && duration.is_none_or(|d| start.position < d) {
+        start.position
+    } else {
+        Duration::ZERO
+    };
+    let mut prepared = None;
     let (video, input, shared) = if source.io.is_some() && tracks.has_video {
         // Never perform network I/O on the window thread's Vulkan queue.
         // Network variants can be adaptive renditions. Only expose the
@@ -83,50 +108,118 @@ pub(super) fn run(
             .videos
             .retain(|v| Some(v.index) == tracks.video_index);
         let shared = ffmpeg::SharedInput::new(input, &tracks);
-        let video = Decoder::Software(crate::native::Video::from_decoder(
+        let video = Decoder::Buffered(crate::native::Video::from_decoder(
             shared.video()?,
             start.render_context.clone(),
         ));
         (Some(video), None, Some(shared))
     } else {
-        let video = if tracks.has_video {
-            Some(Decoder::open(
-                source.path,
-                tracks.video_index.unwrap_or(-1),
-                start.render_context.clone(),
-                #[cfg(target_os = "linux")]
-                remote.clone().filter(|_| start.hardware_decode),
-            )?)
+        // Local audio owns the probe when present. Otherwise its demuxer
+        // and buffered packets can go directly to the software video decoder.
+        let mut input = Some(input);
+        let mut probed = if tracks.audio.is_empty() {
+            input.take()
         } else {
             None
         };
-        if source.io.is_none() {
+        let video = if tracks.has_video {
+            let choice = if seekable && source.io.is_none() {
+                retry
+                    .and_then(|r| r.angle.as_ref())
+                    .or(start.angle.as_ref())
+            } else {
+                None
+            };
+            let (decoder, picture) = angle::open_initial(
+                &mut tracks,
+                choice,
+                position,
+                geometry,
+                updates,
+                &mut |index| {
+                    Decoder::open(
+                        source.path,
+                        probed.take(),
+                        index,
+                        start.render_context.clone(),
+                        #[cfg(target_os = "linux")]
+                        remote.clone().filter(|_| start.hardware_decode),
+                        #[cfg(target_os = "macos")]
+                        start.hardware_decode,
+                    )
+                },
+            )?;
+            prepared = picture;
+            Some(decoder)
+        } else {
+            None
+        };
+        // A retry after playback started already carries the original sidecars
+        // and their encoding choices. Discovering again would duplicate them.
+        if source.io.is_none() && start.retry.is_none() {
             tracks.discover(file);
         }
-        (video, Some(input), None)
+        (video, input, None)
     };
-    let retry = start.retry.as_deref();
-    let preferred = tracks.preferred_audio(start.languages.audio);
-    let selected = if let Some(saved) = retry {
-        saved.restore_files(&mut tracks, seekable);
-        saved.audio(&tracks, preferred)
+    startup.mark("video_open");
+    // DASH video and audio use separate HTTP readers. Both share the session
+    // interrupt and buffering callbacks, but each owns its demuxer and seeks.
+    let web_audio = start
+        .web_audio
+        .as_deref()
+        .map(|path| {
+            if source.io.is_none() || !tracks.has_video || !crate::media::is_url(path) {
+                return Err("Invalid audio stream source");
+            }
+            std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+                .map_err(|_| "Invalid audio URL")
+        })
+        .transpose()?;
+    let audio_source = ffmpeg::Source {
+        path: web_audio.as_deref().unwrap_or(source.path),
+        io: source.io,
+    };
+    let (input, audio_shared) = if web_audio.is_some() {
+        let audio = ffmpeg::Input::from_source(audio_source)?;
+        let info = audio.tracks();
+        if info.audio.is_empty() {
+            return Err("The separate stream has no audio track".into());
+        }
+        tracks.audio = info.audio;
+        tracks.default_audio = info.default_audio;
+        (Some(audio), None)
     } else {
-        preferred
+        (input, shared.as_ref())
     };
-    // Negative IDs are local audio files, never indices in the network input.
+    let preferred = tracks.preferred_audio(start.languages.audio);
+    let soundtracks = start
+        .soundtracks
+        .filter(|saved| source.io.is_none() && saved.valid());
+    let manual = if let Some(saved) = retry {
+        saved.restore_files(&mut tracks);
+        saved.audio(&tracks)
+    } else {
+        soundtracks
+            .as_ref()
+            .and_then(|saved| saved.initial_audio(&tracks))
+    };
+    let selected = manual.unwrap_or(preferred);
     let (selected_audio, audio) = open_audio(
         input,
-        shared.as_ref(),
-        source,
-        selected.filter(|i| *i >= 0),
+        audio_shared,
+        audio_source,
+        selected,
         tracks.default_audio,
     );
+    startup.mark("audio_decode_open");
     // Register every queued path, but only open the last playable track per lane.
     // Resolve explicit secondary choices before any automatic primary selection.
     let mut queued = [Vec::new(), Vec::new()];
     if retry.is_none() {
         for attachment in start.attachments {
-            if let Ok(index) = tracks.attach(&attachment.file) {
+            if attachment.file.is_file()
+                && let Ok(index) = tracks.attach(&attachment.file)
+            {
                 queued[attachment.lane as usize].push(index);
             }
         }
@@ -144,6 +237,7 @@ pub(super) fn run(
         Err(error) if video.is_none() => return Err(error),
         Err(error) => (None, Some(error)),
     };
+    startup.mark("audio_output");
     if let Some(output) = &mut audio {
         output.set_equalizer(start.equalizer);
         output.set_gain(gain);
@@ -151,6 +245,7 @@ pub(super) fn run(
     }
     let disconnected = audio.as_ref().is_some_and(Audio::disconnected);
     let mut session = Session {
+        web_audio,
         shared,
         output: start.output,
         stepped: false,
@@ -160,16 +255,19 @@ pub(super) fn run(
         mix: start.mix,
         equalizer: start.equalizer,
         captions: Default::default(),
+        subtitle_events: None,
         caption_style: Default::default(),
         audio_delay_ms: 0,
         tracks: tracks.clone(),
-        audio_language: start.languages.audio,
+        languages: start.languages,
         video,
         render_context: start.render_context,
         #[cfg(target_os = "linux")]
         remote,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         hardware_decode: start.hardware_decode,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        keep_awake: start.keep_awake,
         audio,
         pending: None,
         video_stats: Default::default(),
@@ -183,7 +281,8 @@ pub(super) fn run(
         preview: tracks.has_video,
         displayed: None,
         raw_is_displayed: false,
-        geometry: retry.map(|r| r.geometry).unwrap_or_default(),
+        geometry,
+        history: Default::default(),
         region: retry
             .map(|r| r.region(seekable, duration))
             .unwrap_or_default(),
@@ -195,34 +294,46 @@ pub(super) fn run(
         snapshot.geometry = session.geometry;
         snapshot.region = session.region;
         snapshot.disconnected = disconnected;
-        snapshot.audio = session.audio.as_ref().and(selected_audio);
+        snapshot.audio_selection(session.audio.as_ref(), selected_audio);
         snapshot.duration = duration;
         snapshot.seekable = seekable;
         snapshot.error = audio_error;
     });
-    if let Some(saved) = retry {
-        if let Some(id) = selected.filter(|i| *i < 0) {
-            session.apply(Command::Audio(Some(id)))?;
+    let restore = match retry {
+        Some(saved) => saved.soundtracks.as_ref(),
+        None => {
+            session.initial_subtitles(queued, start.auto_subtitles, start.caption_setup);
+            soundtracks.as_ref()
         }
-        if saved.audio_delay != 0 {
-            session.apply(Command::AudioDelay(Some(saved.audio_delay)))?;
-        }
-        for lane in [Lane::Primary, Lane::Secondary] {
-            session.adjust_delay(lane, Some(saved.delays[lane as usize]));
-            if let Some(index) = saved.subtitle(lane, &tracks) {
-                session.select_subtitle(lane, Some(index));
-            }
-        }
-    } else {
-        session.initial_subtitles(queued, start.languages, start.auto_subtitles);
+    };
+    if let Some(saved) = restore
+        && session.seekable
+        && session.video.is_some()
+    {
+        session.restore_audio(saved, manual == Some(selected_audio))?;
     }
-    if seekable && !start.position.is_zero() && duration.is_none_or(|d| start.position < d) {
-        session.apply(Command::Seek(start.position))?;
+    if let Some(saved) = retry {
+        session.restore_subtitles(saved);
+    }
+    startup.mark("restore_tracks");
+    if let Some(picture) = prepared {
+        if !position.is_zero() {
+            session.finish_seek(position)?;
+        }
+        session.present_angle(picture);
+        session.wall = Instant::now();
+        session.update_transport();
+    } else if !position.is_zero() {
+        if let Err(error) = session.seek(position) {
+            session.report(error);
+        }
+        session.update_transport();
     }
     if start.speed != Speed::NORMAL {
         session.apply(Command::Speed(start.speed))?;
     }
-    session.run(rx)
+    startup.mark("initial_seek");
+    session.run(rx, startup)
 }
 
 fn open_audio(
@@ -253,30 +364,63 @@ fn open_audio(
     (Some(index), decoder.map(Some))
 }
 
+impl super::Snapshot {
+    fn audio_selection(&mut self, audio: Option<&Audio>, index: Option<i32>) {
+        self.audio = audio.and(index);
+        self.replay_levels = audio.map(Audio::replay_levels).unwrap_or_default();
+    }
+}
+
 impl Session<'_> {
-    fn run(mut self, rx: mpsc::Receiver<Command>) -> Result<(), String> {
-        #[cfg(target_os = "linux")]
+    fn run(
+        mut self,
+        rx: mpsc::Receiver<Command>,
+        startup: crate::startup::Startup,
+    ) -> Result<(), String> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut power = power::PlaybackPower::default();
+        let mut startup = Some(startup);
         loop {
             match rx.try_recv() {
                 Ok(command) => self.receive(command, &rx)?,
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 Err(mpsc::TryRecvError::Empty) => {}
             }
+            let reload = self.refresh_edited_subtitles();
             self.tick()?;
-            #[cfg(target_os = "linux")]
-            power.update(self.playing, self.video.is_some());
+            if let Some(mut timing) = startup.take() {
+                timing.mark("first_tick");
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            power.update(self.keep_awake, self.playing, self.video.is_some());
 
-            if !self.playing
-                && !self.preview
-                && !self.captions.iter().any(|c| c.needs_data(self.position))
+            // Poll commands and refill audio between subtitle batches without
+            // inserting a frame delay for every 128 packets of a local subtitle scan.
+            if !self.preview
+                && self
+                    .captions
+                    .iter()
+                    .any(|c| c.gathering_subtitles(self.position))
             {
+                continue;
+            }
+            let idle = !self.playing
+                && !self.preview
+                && !self.captions.iter().any(|c| c.needs_data(self.position));
+            if idle && reload.is_none() {
                 match rx.recv() {
                     Ok(command) => self.receive(command, &rx)?,
                     Err(_) => return Ok(()),
                 }
             } else {
-                let wait = self.next_wait();
+                let mut wait = if idle {
+                    Duration::MAX
+                } else {
+                    self.next_wait()
+                };
+                if let Some(at) = reload {
+                    wait = wait.min(at.saturating_duration_since(Instant::now()));
+                }
                 if wait.is_zero() {
                     // The loop polls commands before doing any further work.
                     continue;
@@ -346,7 +490,31 @@ impl Session<'_> {
         Ok(())
     }
 
+    fn select_audio(&mut self, index: Option<i32>) {
+        match self.switch_audio(index) {
+            Ok(()) => super::publish_event(self.updates, |events| {
+                events.update.audio_changed = true;
+                let s = &mut events.snapshot;
+                s.audio_selection(self.audio.as_ref(), index);
+                s.disconnected = self.audio.as_ref().is_some_and(Audio::disconnected);
+                s.error = None;
+            }),
+            Err(e) => self.report(e),
+        }
+    }
+
     fn apply(&mut self, command: Command) -> Result<(), String> {
+        let previous = matches!(
+            &command,
+            Command::Delay(..)
+                | Command::SyncSubtitle { .. }
+                | Command::SwapSubtitles
+                | Command::Subtitle(..)
+                | Command::Charset(..)
+                | Command::Cycle(super::TrackCycle::Subtitle(_))
+                | Command::Attach(_)
+        )
+        .then(|| self.caption_versions());
         match command {
             Command::Navigate(_) => unreachable!("navigation is composed by receive"),
             Command::Tool(tool) => {
@@ -369,7 +537,7 @@ impl Session<'_> {
                     self.report(error);
                 }
                 self.update_transport();
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 publish(self.updates, |s| s.stopped = true);
             }
             Command::Hidden(hidden) => {
@@ -395,26 +563,26 @@ impl Session<'_> {
                 self.resume_on_show = false;
                 self.play(wanted)?;
             }
-            Command::Seek(position) if self.seekable => {
-                if let Err(error) = self.seek(position) {
-                    self.report(error);
-                }
-                self.update_transport();
-            }
-            Command::Seek(_) => {}
+            Command::Seek(request) => self.user_seek(request),
             Command::Output(id) => {
                 if let Err(error) = self.switch_output(id) {
                     self.report(error);
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Command::KeepAwake(mode) => self.keep_awake = mode,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Command::HardwareDecode(enabled) => {
                 self.hardware_decode = enabled;
-                if self.seekable
+                #[cfg(target_os = "linux")]
+                let switch = self.remote.is_some()
+                    && matches!(self.video, Some(Decoder::Vulkan(_))) != enabled;
+                #[cfg(target_os = "macos")]
+                let switch = true;
+                if switch
+                    && self.seekable
                     && self.source.io.is_none()
-                    && self.remote.is_some()
                     && let Some(index) = self.tracks.video_index
-                    && matches!(self.video, Some(Decoder::Vulkan(_))) != enabled
                     && let Err(error) = self.change_decoder(index)
                 {
                     self.report(error);
@@ -425,39 +593,62 @@ impl Session<'_> {
                     self.report(error);
                 }
             }
-            Command::Audio(index) => match self.switch_audio(index) {
-                Ok(()) => publish(self.updates, |s| {
-                    s.audio = index;
-                    s.disconnected = self.audio.as_ref().is_some_and(Audio::disconnected);
-                    s.error = None;
-                }),
-                Err(e) => self.report(e),
-            },
+            Command::Audio(index) => self.select_audio(index),
             Command::CaptionStyle(style) => self.caption_style = style,
             Command::AttachAudio(path) => match self.attach_audio(&path) {
-                Ok(index) => publish(self.updates, |s| {
+                Ok(index) => super::publish_event(self.updates, |events| {
+                    events.update.audio_changed = true;
+                    let s = &mut events.snapshot;
                     s.tracks = self.tracks.clone();
-                    s.audio = Some(index);
+                    s.audio_selection(self.audio.as_ref(), Some(index));
                     s.error = None;
                 }),
                 Err(e) => self.report(e),
             },
-            Command::Attach(track) => match self.attach_subtitle(track.lane, &track.file) {
-                Ok(()) => super::publish_event(self.updates, |events| events.attached.push(track)),
-                Err(e) => self.report(e),
-            },
+            Command::OnlineSubtitle(lane, path) => {
+                if let Err(e) = self.attach_subtitle(lane, |tracks| tracks.attach_download(path)) {
+                    self.report(e);
+                }
+            }
+            Command::Attach(track) => {
+                match self.attach_subtitle(track.lane, |tracks| tracks.attach(&track.file)) {
+                    Ok(()) => super::publish_event(self.updates, |events| {
+                        events.update.attached.push(track)
+                    }),
+                    Err(e) => self.report(e),
+                }
+            }
             Command::Charset(lane, track, charset) => self.change_charset(lane, track, charset),
+            Command::WatchSubtitles(sender) => self.watch_subtitles(sender),
+            Command::SubtitleEdited(token) => self.subtitle_edited(token),
+            Command::ReloadSubtitle(lane, revision) => self.reload_subtitle(lane, revision),
+            Command::SwapSubtitles => self.swap_subtitles(),
             Command::Subtitle(lane, index) => self.select_subtitle(lane, index),
-            Command::CycleSubtitle => {
-                let next = self
-                    .updates
-                    .lock()
-                    .unwrap()
-                    .snapshot
-                    .primary
-                    .track
-                    .map_or(0, |i| i + 1);
-                self.next_subtitle_from(next);
+            Command::Cycle(track) => {
+                // Resolve against the last completed switch, even when several
+                // key presses arrived before the next UI frame.
+                match track {
+                    super::TrackCycle::Audio => {
+                        let current = self.updates.lock().unwrap().snapshot.audio;
+                        let list = &self.tracks.audio;
+                        if list.is_empty() {
+                            return Ok(());
+                        }
+                        let next = list
+                            .iter()
+                            .position(|t| Some(t.index) == current)
+                            .map_or(0, |i| (i + 1) % list.len());
+                        self.select_audio(Some(list[next].index));
+                    }
+                    super::TrackCycle::Subtitle(lane) => self.cycle_subtitle(lane),
+                }
+                super::publish_event(self.updates, |events| {
+                    events.update.feedback = events
+                        .snapshot
+                        .error
+                        .is_none()
+                        .then_some(super::Feedback::Track(track));
+                });
             }
             Command::AudioDelay(delta) => {
                 if self.seekable && self.video.is_some() && self.audio.is_some() {
@@ -466,7 +657,10 @@ impl Session<'_> {
                         match self.retime_audio(self.speed, delay, None) {
                             Ok(()) => {
                                 self.audio_delay_ms = delay;
-                                publish(self.updates, |s| s.audio_delay_ms = delay);
+                                super::publish_event(self.updates, |events| {
+                                    events.snapshot.audio_delay_ms = delay;
+                                    events.update.audio_changed = true;
+                                });
                             }
                             Err(e) => self.report(e),
                         }
@@ -477,8 +671,8 @@ impl Session<'_> {
             Command::SyncSubtitle {
                 lane,
                 revision,
-                delay_ms,
-            } => self.sync_subtitle(lane, revision, delay_ms),
+                timing,
+            } => self.sync_subtitle(lane, revision, timing),
             Command::Speed(speed) => {
                 if self.speed != speed {
                     if let Err(error) = self.retime_audio(speed, self.audio_delay_ms, None) {
@@ -509,6 +703,16 @@ impl Session<'_> {
                 if let Some(audio) = &self.audio {
                     audio.set_gain(gain);
                 }
+            }
+        }
+        if let Some(before) = previous {
+            let after = self.caption_versions();
+            if before != after {
+                super::publish_event(self.updates, |events| {
+                    for i in 0..2 {
+                        events.update.captions_changed[i] |= before[i] != after[i];
+                    }
+                });
             }
         }
         Ok(())
@@ -547,11 +751,15 @@ impl Session<'_> {
             0
         };
         self.seek_video(target, delay)?;
+        self.finish_seek(target)
+    }
+
+    fn finish_seek(&mut self, target: Duration) -> Result<(), String> {
         self.align_streams(target)?;
         self.position = target;
         self.wall = Instant::now();
         self.ended = false;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         publish(self.updates, |s| {
             s.position = target;
             s.stopped = false;
@@ -599,7 +807,7 @@ impl Session<'_> {
                 Some(Err(error)) => {
                     self.audio = None;
                     publish(self.updates, |s| {
-                        s.audio = None;
+                        s.audio_selection(None, None);
                         s.error = Some(error);
                     });
                     self.position = self.position.saturating_add(elapsed);
@@ -639,10 +847,10 @@ impl Session<'_> {
             }
             if self.pending.is_none() && !self.eof {
                 self.raw_is_displayed = false;
-                self.pending = video.next()?;
+                self.pending = video.next()?.map(|f| f.first(self.geometry.deinterlace));
                 self.eof = self.pending.is_none();
             }
-            let Some(frame) = self.pending.as_ref() else {
+            let Some(frame) = self.pending else {
                 if self.displayed.is_none() {
                     return Err("FFmpeg returned no video frames".into());
                 }
@@ -653,28 +861,35 @@ impl Session<'_> {
             };
             let pts = frame.position();
             if self.preview {
-                let at_end = self.duration == Some(self.position);
-                if frame.ends_at() < self.position || (!at_end && frame.ends_at() == self.position)
-                {
-                    self.pending = None;
+                let target = if self.duration == Some(self.position) {
+                    self.position.saturating_sub(Duration::from_micros(1))
+                } else {
+                    self.position
+                };
+                if !video.holds_at(frame, target)? {
+                    self.pending = frame.following();
                     continue;
                 }
             } else if pts > self.position {
                 break;
-            } else if self.displayed.is_some() && pacing::expired(frame, self.position) {
+            } else if self.displayed.is_some()
+                && pacing::expired(&frame, self.position)
+                && (!self.seekable || !video.holds_at(frame, self.position)?)
+            {
                 self.video_stats.skipped += 1;
-                self.pending = None;
+                self.pending = frame.following();
                 continue;
             }
 
-            let picture = video.render(frame, self.geometry)?;
+            let picture = video.render(&frame, self.geometry)?;
             self.video_stats.rendered += 1;
             self.video_stats.lateness = if self.preview {
                 Duration::ZERO
             } else {
                 self.position.saturating_sub(pts)
             };
-            self.displayed = self.pending.take();
+            self.displayed = Some(frame);
+            self.pending = frame.following();
             self.raw_is_displayed = true;
             if self.preview {
                 self.preview = false;
@@ -720,7 +935,7 @@ impl Session<'_> {
         };
         if needs_update {
             publish(self.updates, |snapshot| {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if self.playing || !position.is_zero() {
                     snapshot.stopped = false;
                 }

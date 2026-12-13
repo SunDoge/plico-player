@@ -45,18 +45,30 @@ struct Track {
     title: String,
     artist: Option<String>,
     album: Option<String>,
+    artwork: Option<Arc<[u8]>>,
+    cover_file: std::sync::OnceLock<Option<tempfile::TempPath>>,
     duration: Option<Duration>,
 }
 
 impl Track {
+    // Only the bus thread or a D-Bus property request creates the private
+    // file. Its URL stays valid for this track, including while paused.
+    fn art_url(&self) -> Option<String> {
+        use std::io::Write;
+        let bytes = self.artwork.as_ref()?;
+        let file = self
+            .cover_file
+            .get_or_init(|| {
+                let mut file = tempfile::Builder::new().suffix(".png").tempfile().ok()?;
+                file.write_all(bytes).ok()?;
+                Some(file.into_temp_path())
+            })
+            .as_ref()?;
+        url::Url::from_file_path(file).ok().map(Into::into)
+    }
+
     fn new(serial: u64, path: &std::path::Path, state: &Snapshot) -> Self {
-        let title = state.tracks.title.clone().unwrap_or_else(|| {
-            crate::media::display(path)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        });
+        let title = crate::media::system_title(path, state.tracks.title.as_deref());
         Self {
             serial,
             id: OwnedObjectPath::try_from(format!("/org/mpris/MediaPlayer2/track/{serial}"))
@@ -64,6 +76,8 @@ impl Track {
             title,
             artist: state.tracks.artist.clone(),
             album: state.tracks.album.clone(),
+            artwork: state.tracks.artwork.clone(),
+            cover_file: Default::default(),
             duration: state.duration,
         }
     }
@@ -118,7 +132,7 @@ impl PlayerView {
             next: self.list.can_step(true),
             seekable: state.seekable,
             seek_serial: state.seek_serial,
-            speed: self.settings.speed,
+            speed: state.speed,
             volume: self.settings.volume.level(),
             repeat: self.list.repeat,
             shuffle: self.list.shuffled(),

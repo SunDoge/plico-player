@@ -13,8 +13,9 @@ use std::{
 };
 
 mod equalizer;
+mod limiter;
 mod mix;
-pub(crate) use mix::{Channels, Mix};
+pub(crate) use mix::{Channels, Mix, ReplayGain};
 mod output;
 pub(crate) use equalizer::{Equalizer, FREQUENCIES};
 pub(crate) use output::{Devices, OutputId, output_devices};
@@ -26,11 +27,13 @@ struct Queue {
     playing: bool,
     gain: f32,
     mixer: mix::Mixer,
+    limiter: limiter::Limiter,
     rate: u32,
     // Device frames consumed since the latest seek, speed or offset change.
     cursor: i64,
-    // Device frame and predicted presentation time of the last submitted block.
-    anchor: Option<(i64, Instant)>,
+    // Each entry starts a block of actual media, excluding callback silence.
+    // A device can request several blocks ahead of the audible position.
+    anchors: VecDeque<(i64, Instant)>,
 }
 
 impl Queue {
@@ -40,24 +43,25 @@ impl Queue {
             playing: false,
             gain: 1.0,
             mixer: Default::default(),
+            limiter: limiter::Limiter::new(rate),
             rate,
             cursor: 0,
-            anchor: None,
+            anchors: VecDeque::with_capacity(64),
         }
     }
 
     fn position(&self, now: Instant) -> i64 {
-        let Some((start, at)) = self.anchor else {
-            return self.cursor;
-        };
-        let elapsed = if now >= at {
-            (now - at).as_secs_f64()
-        } else {
-            -(at - now).as_secs_f64()
-        };
-        start
-            .saturating_add((elapsed * f64::from(self.rate)) as i64)
-            .clamp(0, self.cursor)
+        let mut end = self.cursor;
+        for &(start, at) in self.anchors.iter().rev() {
+            if now >= at {
+                let frames = ((now - at).as_secs_f64() * f64::from(self.rate)) as i64;
+                return start.saturating_add(frames).min(end);
+            }
+            // Never extrapolate a later block backwards across an underrun
+            // or a pause. The previous block ends at this media cursor.
+            end = start;
+        }
+        end
     }
 
     fn output<T: SizedSample + FromSample<f32>>(
@@ -69,7 +73,12 @@ impl Queue {
         if !self.playing || self.samples.is_empty() {
             return;
         }
-        self.anchor = Some((self.cursor, at));
+        // Bound history without growing the deque on the audio thread.
+        if self.anchors.len() == self.anchors.capacity() {
+            self.anchors.pop_front();
+        }
+        let at = self.anchors.back().map_or(at, |&(_, prev)| at.max(prev));
+        self.anchors.push_back((self.cursor, at));
         for frame in data.chunks_exact_mut(channels) {
             let Some(input) = self.samples.pop_front() else {
                 break;
@@ -79,12 +88,16 @@ impl Queue {
             if self.gain == 0. {
                 continue;
             }
-            let [left, right] = [left * self.gain, right * self.gain];
+            let mut samples = [left * self.gain, right * self.gain];
             if channels == 1 {
-                frame[0] = T::from_sample(((left + right) * 0.5).clamp(-1., 1.));
-            } else {
-                frame[0] = T::from_sample(left.clamp(-1., 1.));
-                frame[1] = T::from_sample(right.clamp(-1., 1.));
+                samples = [(samples[0] + samples[1]) * 0.5; 2];
+            }
+            if self.mixer.limiting() {
+                samples = self.limiter.apply(samples);
+            }
+            frame[0] = T::from_sample(samples[0].clamp(-1., 1.));
+            if channels > 1 {
+                frame[1] = T::from_sample(samples[1].clamp(-1., 1.));
             }
         }
     }
@@ -150,7 +163,13 @@ impl Audio {
                 mpsc::channel().1,
             ),
         };
-        let equalizer = equalizer::Processor::new(queue.lock().unwrap().rate);
+        let levels = decoder.replay_levels();
+        let rate = {
+            let mut q = queue.lock().unwrap();
+            q.mixer.source(levels);
+            q.rate
+        };
+        let equalizer = equalizer::Processor::new(rate);
         Self {
             device,
             output,
@@ -191,6 +210,7 @@ impl Audio {
             source.min(duration.saturating_sub(Duration::from_micros(1)))
         });
         decoder.seek(target)?;
+        let levels = replacement.as_ref().map(Decoder::replay_levels);
         if let Some(decoder) = replacement {
             self.decoder = decoder;
         }
@@ -204,7 +224,11 @@ impl Audio {
         self.eof = false;
         let mut q = self.queue.lock().unwrap();
         q.samples.clear();
-        q.anchor = None;
+        q.limiter.reset();
+        if let Some(levels) = levels {
+            q.mixer.source(levels);
+        }
+        q.anchors.clear();
         q.cursor = 0;
         if let Some((_, cursor, _)) = &mut self.pending_failure {
             *cursor = 0;
@@ -231,15 +255,26 @@ impl Audio {
         }
     }
 
+    pub(crate) fn replay_levels(&self) -> crate::ffmpeg::ReplayLevels {
+        self.queue.lock().unwrap().mixer.levels
+    }
+
     pub(crate) fn set_mix(&self, mix: Mix) {
         let mut queue = self.queue.lock().unwrap();
         // Crossfade for 10 ms during playback, apply immediately before starting.
         let frames = if queue.playing { queue.rate / 100 } else { 0 };
+        if !mix.limiter {
+            queue.limiter.reset();
+        }
         queue.mixer.set(mix, frames);
     }
 
     pub(crate) fn set_gain(&self, gain: f32) {
-        self.queue.lock().unwrap().gain = gain;
+        let mut queue = self.queue.lock().unwrap();
+        if gain == 0. {
+            queue.limiter.reset();
+        }
+        queue.gain = gain;
     }
 
     pub(crate) fn tick(&mut self) -> Result<Option<Duration>, String> {

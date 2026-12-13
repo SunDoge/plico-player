@@ -3,7 +3,12 @@ pub(crate) const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "oga", "ogg", "opus", "wav", "wma",
 ];
 
-pub(crate) const SUBTITLE_EXTENSIONS: [&str; 6] = ["srt", "vtt", "ass", "ssa", "sup", "lrc"];
+pub(crate) const SUBTITLE_EXTENSIONS: [&str; 7] = ["srt", "vtt", "ass", "ssa", "sup", "lrc", "idx"];
+
+fn vobsub_pair(path: &std::path::Path) -> bool {
+    let regular = |p: &std::path::Path| p.symlink_metadata().is_ok_and(|m| m.is_file());
+    regular(path) && regular(&path.with_extension("sub"))
+}
 
 pub(crate) fn subtitle_format(path: &std::path::Path) -> Option<usize> {
     let ext = path.extension()?.to_str()?;
@@ -13,6 +18,10 @@ pub(crate) fn subtitle_format(path: &std::path::Path) -> Option<usize> {
 }
 
 mod decoder;
+#[cfg(test)]
+pub(crate) use decoder::Chapter;
+#[cfg(test)]
+pub(crate) use decoder::test_http::serve_once;
 mod resample;
 mod tempo;
 pub(crate) use tempo::Tempo;
@@ -27,7 +36,8 @@ mod sys;
 const PLAYER_AGAIN: i32 = -libc::EAGAIN;
 
 pub(crate) use decoder::{
-    Captions, Cue, Decoder, Input, SharedInput, Source, StreamIo, Track, Tracks, subtitle_suffix,
+    AssScript, Captions, Cue, Decoder, Indexed, Input, RenderFrames, ReplayLevels, SharedInput,
+    Source, StreamIo, Track, Tracks, download_subtitle, subtitle_suffix,
 };
 pub(crate) use resample::Resampler;
 
@@ -139,7 +149,7 @@ mod tests {
         .unwrap();
         for (source, index) in [(&path, tracks.subtitles[0].index), (&sidecar, -1)] {
             let mut captions =
-                Captions::open(Source::local(source), index, None, Duration::ZERO).unwrap();
+                Captions::open(Source::local(source), index, None, Duration::ZERO, None).unwrap();
             assert!(captions.at(Duration::from_millis(300)).unwrap().is_none());
             for (sec, expected) in [
                 (2, "First line, test\n字幕测试"),

@@ -1,24 +1,75 @@
-use super::{files, *};
+use super::{files, relink::Relink, *};
 use std::{sync::mpsc, thread::JoinHandle};
 
 pub(in crate::view) enum Job {
+    Restore(plico_platform::preferences::Preferences),
     Clipboard(String),
+    Locate(PathBuf, Relink),
     Import(Vec<PathBuf>, bool),
-    Export(PathBuf, Batch),
+    Export(PathBuf, Box<Batch>),
 }
 
 enum Done {
+    Restored(Option<Box<Playlist>>),
     Direct(Vec<PathBuf>),
     Imported(Batch, bool),
     Saved,
+    Located(PathBuf, Relink),
 }
 
 pub(in crate::view) struct Task {
     rx: mpsc::Receiver<Result<Done, String>>,
+    session: Option<u64>,
     thread: JoinHandle<()>,
 }
 
+// Probe on the playlist worker before changing any queue entry. Do not
+// interpret a replacement path as a link, folder or nested playlist.
+fn probe_replacement(path: PathBuf) -> Result<PathBuf, String> {
+    if !path.is_absolute() || crate::media::is_url(&path) || !files::media(&path) || !path.is_file()
+    {
+        return Err("Choose a local video or audio file".into());
+    }
+    let file = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| "Invalid media path")?;
+    let input = crate::ffmpeg::Input::from_source(crate::ffmpeg::Source::local(&file))?;
+    let tracks = input.tracks();
+    if !tracks.has_video && tracks.audio.is_empty() {
+        return Err("No audio or video found in the selected file".into());
+    }
+    Ok(path)
+}
+
 impl PlayerView {
+    pub(in crate::view) fn locate_file(&mut self, path: PathBuf) {
+        if let Some(old) = self.path.as_deref() {
+            let attachments = Relink::snapshot(&mut self.list, old);
+            self.queue_job(Job::Locate(path, attachments));
+        }
+    }
+
+    fn relink_current(&mut self, path: PathBuf, attachments: Relink) {
+        let Some(old) = self.path.as_deref() else {
+            return;
+        };
+        if crate::media::is_url(old) || !self.list.current_matches(old) {
+            return;
+        }
+        let Some(restore) = self.playback.as_ref().and_then(Playback::retry_point) else {
+            return;
+        };
+        let i = self.list.current;
+        self.series_scan = None;
+        self.list.durations.stop();
+        self.list.durations.values.remove(&i);
+        attachments.apply(&mut self.list);
+        self.bookmarks.copy_to(&path);
+        self.list.files[i] = path.clone();
+        // Rediscover sidecars at the new path. Explicit attachments and
+        // per-item settings are already keyed by this playlist occurrence.
+        self.open(path, Some(restore.transport));
+    }
+
     pub(in crate::view) fn accept_files(&mut self, mut files: Vec<PathBuf>, append: bool) {
         for file in &mut files {
             if let Some(raw) = file.to_str()
@@ -51,8 +102,10 @@ impl PlayerView {
     }
 
     fn install_direct(&mut self, files: Vec<PathBuf>, append: bool) {
-        let single =
-            files.len() == 1 && !append && crate::ffmpeg::subtitle_format(&files[0]).is_none();
+        let single = files.len() == 1
+            && !append
+            && !files::is_xml(&files[0])
+            && crate::ffmpeg::subtitle_format(&files[0]).is_none();
         self.install_files(files.into(), append);
         if single {
             self.discover_series();
@@ -65,10 +118,16 @@ impl PlayerView {
         }
         let wake = self.wake.clone();
         let (tx, rx) = mpsc::channel();
+        let session = matches!(job, Job::Locate(..)).then_some(self.input_epoch);
         let worker = std::thread::Builder::new()
             .name("player-playlist".into())
             .spawn(move || {
                 let result = match job {
+                    Job::Locate(path, attachments) => probe_replacement(path).map(|path| {
+                        let moved = attachments.resolve(&path);
+                        Done::Located(path, moved)
+                    }),
+                    Job::Restore(store) => restore::load(&store).map(Done::Restored),
                     Job::Clipboard(text) => crate::media::clipboard(&text)
                         .map_err(String::from)
                         .and_then(|paths| {
@@ -92,7 +151,11 @@ impl PlayerView {
             });
         match worker {
             Ok(thread) => {
-                self.queue_task = Some(Task { thread, rx });
+                self.queue_task = Some(Task {
+                    thread,
+                    rx,
+                    session,
+                });
                 self.load_error = None;
             }
             Err(e) => self.load_error = Some(e.to_string()),
@@ -106,13 +169,35 @@ impl PlayerView {
             Err(_) => Err("Playlist operation failed".into()),
             Ok(result) => result,
         };
+        let stale = task
+            .session
+            .is_some_and(|session| session != self.input_epoch);
         self.finish_playlist();
         self.refresh = true;
+        if stale {
+            return;
+        }
         match result {
+            Ok(Done::Restored(list)) => {
+                if let Some(list) = list
+                    && self.path.is_none()
+                    && self.list.files.is_empty()
+                    && self.can_restore_playlist()
+                {
+                    self.list = *list;
+                    self.open_session(
+                        self.list.files[self.list.current].clone(),
+                        None,
+                        false,
+                        None,
+                    );
+                }
+            }
             Ok(Done::Direct(files)) => self.install_direct(files, false),
             Ok(Done::Imported(files, append)) => {
                 self.review_list(files, review::Operation::Import { append })
             }
+            Ok(Done::Located(path, moved)) => self.relink_current(path, moved),
             Ok(Done::Saved) => {}
             Err(error) => self.load_error = Some(error),
         }
@@ -205,7 +290,7 @@ fn playlist_switches_keep_audio() {
 }
 
 #[cfg(test)]
-fn await_job(view: &mut PlayerView) {
+pub(super) fn await_job(view: &mut PlayerView) {
     let start = std::time::Instant::now();
     while view.queue_task.is_some() {
         view.poll_updates();

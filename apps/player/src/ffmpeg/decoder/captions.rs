@@ -1,8 +1,28 @@
 mod bitmap;
 mod encoding;
+mod fonts;
+mod matroska;
+mod script;
+pub(crate) use script::AssScript;
+
+pub(crate) struct Indexed {
+    pub cues: Vec<Cue>,
+    pub script: Option<AssScript>,
+}
+
 use super::*;
 use crate::subtitles::Charset;
 use std::sync::Arc;
+
+const PREROLL: Duration = Duration::from_secs(10);
+
+pub(super) fn local_path(path: &CStr) -> Option<&std::path::Path> {
+    #[cfg(unix)]
+    let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path.to_bytes());
+    #[cfg(not(unix))]
+    let path = path.to_str().ok()?;
+    Some(std::path::Path::new(path))
+}
 
 pub(crate) struct Cue {
     pub start: Duration,
@@ -11,12 +31,35 @@ pub(crate) struct Cue {
     pub picture: bool,
 }
 
+pub(crate) struct MovieFonts<'a> {
+    path: &'a CStr,
+    read_attachments: bool,
+}
+
+impl Tracks {
+    pub(crate) fn movie_fonts<'a>(&self, source: Source<'a>) -> Option<MovieFonts<'a>> {
+        (source.io.is_none() && self.has_video).then_some(MovieFonts {
+            path: source.path,
+            read_attachments: self.has_font_attachments,
+        })
+    }
+}
+
 pub(crate) struct Captions {
     stream: Decoder,
     external: bool,
     pub(crate) styled: Option<crate::ass::Renderer>,
     pub(crate) bitmap: Option<bitmap::Timeline>,
     cues: Vec<Cue>,
+    // Reuse joined overlapping dialogue until a cue starts, ends or is decoded.
+    joined: Option<(std::ops::Range<Duration>, Arc<str>)>,
+    // Standalone ASS packets arrive in start order. Keep only events extending
+    // the furthest known end, so a seek can find the first possible overlap.
+    ass_ranges: Vec<(Duration, Duration)>,
+    long_cues: matroska::Index,
+    probes: Vec<Duration>,
+    probe: usize,
+    resume: Duration,
     through: Duration,
     eof: bool,
 }
@@ -27,8 +70,9 @@ impl Captions {
         index: i32,
         charset: Charset,
         position: Duration,
+        movie: Option<MovieFonts<'_>>,
     ) -> Result<Self, String> {
-        let mut captions = Self::new(source, index, charset, false)?;
+        let mut captions = Self::new(source, index, charset, false, movie)?;
         if position > Duration::from_secs(10) {
             captions.seek(position)?;
         }
@@ -40,57 +84,100 @@ impl Captions {
         index: i32,
         charset: Charset,
         indexing: bool,
+        movie: Option<MovieFonts<'_>>,
     ) -> Result<Self, String> {
         let path = source.path;
-        let mut stream = encoding::input(source, index, charset)?
+        // External VobSub uses a real stream index within the sidecar.
+        let external = index == -1 || source.is_vobsub();
+        let decoder = if indexing && source.io.is_some() {
+            Decoder::auxiliary_input(source)?
+        } else {
+            encoding::input(source, index, charset)?
+        };
+        let mut stream = decoder
             .decode(AVMEDIA_TYPE_SUBTITLE, index, |_| Ok(()))?
             .ok_or("Subtitle track not found")?;
         let styled = if indexing {
             None
         } else {
-            ass_renderer(&stream)?
+            ass_renderer(&stream, movie, external)?
         };
         // SAFETY: decode returned an open context.
-        let pgs = unsafe { (*stream.codec).codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE };
-        if pgs && index == -1 {
+        let codec = unsafe { (*stream.codec).codec_id };
+        let pgs = codec == AV_CODEC_ID_HDMV_PGS_SUBTITLE;
+        let picture = pgs || codec == AV_CODEC_ID_DVD_SUBTITLE;
+        if picture && external {
             stream.origin = 0;
         }
+        let long_cues = if !indexing && !external && source.io.is_none() && !picture {
+            matroska::Index::load(path, stream.origin).unwrap_or_default()
+        } else {
+            matroska::Index::default()
+        };
         Ok(Self {
+            long_cues,
+            probes: Vec::new(),
+            probe: 0,
+            resume: Duration::ZERO,
             styled,
-            bitmap: pgs.then(|| bitmap::Timeline::new((index == -1).then(|| path.to_owned()))),
+            bitmap: picture
+                .then(|| bitmap::Timeline::new((pgs && index == -1).then(|| path.to_owned()))),
             stream,
-            external: index == -1,
+            external,
             cues: Vec::new(),
+            joined: None,
+            ass_ranges: Vec::new(),
             through: Duration::ZERO,
             eof: false,
         })
     }
 
     /// Read on an independent worker only on explicit navigation/search.
-    /// Skip video/audio packets and avoid allocating libass or PGS surfaces.
+    /// Skip video/audio packets and avoid allocating libass or bitmap surfaces.
     pub(crate) fn index(
         path: &CStr,
         index: i32,
         charset: Charset,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Vec<Cue>, String> {
-        let mut reader = Self::new(Source::local(path), index, charset, true)?;
+        Self::index_source(Source::local(path), index, charset, cancel).map(|index| index.cues)
+    }
+
+    pub(crate) fn index_source(
+        source: Source<'_>,
+        index: i32,
+        charset: Charset,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Indexed, String> {
+        let remote = source.io.is_some();
+        let mut reader = Self::new(source, index, charset, true, None)?;
         // SAFETY: this worker exclusively owns its format context.
         unsafe {
             let input = &*reader.stream.input;
             for i in 0..input.nb_streams {
-                if i as i32 != reader.stream.index {
+                // Keep network packets flowing through the loop so sparse
+                // subtitles don't prevent cancellation and byte accounting.
+                if !remote && i as i32 != reader.stream.index {
                     (**input.streams.add(i as usize)).discard = AVDISCARD_ALL;
                 }
             }
         }
+        let mut script = AssScript::new(&reader.stream);
         let mut bytes = 0usize;
         while !reader.eof {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err("Subtitle indexing cancelled".into());
             }
             let before = reader.cues.len();
-            reader.read_packet(None)?;
+            reader.read_packet(None, &mut script)?;
+            if remote {
+                // SAFETY: the indexer owns both the demuxer and its AVIO context.
+                let input =
+                    unsafe { (*reader.stream.input).pb.as_ref() }.ok_or("Missing network input")?;
+                if input.bytes_read > 512 * 1024 * 1024 {
+                    return Err("Stream exceeded the 512 MiB subtitle scan budget".into());
+                }
+            }
             for cue in &reader.cues[before..] {
                 bytes = bytes.saturating_add(cue.text.len());
             }
@@ -99,7 +186,10 @@ impl Captions {
             }
         }
         reader.cues.sort_by_key(|cue| cue.start);
-        Ok(reader.cues)
+        Ok(Indexed {
+            cues: reader.cues,
+            script: script.filter(|s| !s.events.is_empty()),
+        })
     }
 
     pub(crate) fn seek(&mut self, position: Duration) -> Result<(), String> {
@@ -127,11 +217,58 @@ impl Captions {
         }
         // A standalone subtitle file has no keyframe before its first cue.
         // Seek to the preceding event, or forward when still in the opening gap.
-        let target = if self.external && self.styled.is_none() {
+        let target = if self.reading_ass_sidecar() {
+            // Never jump over unindexed events. Continue reading in bounded
+            // batches on a first forward seek, including an initial resume.
+            let i = self.ass_ranges.partition_point(|&(_, end)| end <= position);
+            let Some(&(start, _)) = self.ass_ranges.get(i).or(self.ass_ranges.last()) else {
+                return Ok(());
+            };
+            start.min(position).saturating_sub(Duration::from_millis(1))
+        } else if self.external {
             position
         } else {
-            position.saturating_sub(Duration::from_secs(10))
+            position.saturating_sub(PREROLL)
         };
+        self.probes.clear();
+        self.probe = 0;
+        self.resume = target;
+        self.probes
+            .extend(self.long_cues.overlaps(position, target).take(16));
+        self.probes.dedup();
+        if self.bitmap.is_some() && !target.is_zero() {
+            // Matroska loads its cue table lazily on the first ordinary seek.
+            self.reposition(target)?;
+            if let Some(at) = bitmap::previous_display(&self.stream, position)
+                && at < target
+            {
+                self.probes.push(at);
+                self.start_probe()?;
+            }
+        } else {
+            self.start_probe()?;
+        }
+        self.cues.clear();
+        self.joined = None;
+        if let Some(renderer) = &mut self.styled {
+            renderer.clear();
+        }
+        Ok(())
+    }
+
+    // Recover only the indexed starts, then jump to the ordinary preroll.
+    // A missing or unusable hint must not break the normal seek.
+    fn start_probe(&mut self) -> Result<(), String> {
+        while let Some(&at) = self.probes.get(self.probe) {
+            if self.reposition(at).is_ok() {
+                return Ok(());
+            }
+            self.probes.remove(self.probe);
+        }
+        self.reposition(self.resume)
+    }
+
+    fn reposition(&mut self, target: Duration) -> Result<(), String> {
         let us = i64::try_from(target.as_micros()).map_err(|_| "Subtitle position out of range")?;
         let d = &mut self.stream;
         // SAFETY: This decoder owns a separate input, used only by the worker.
@@ -151,18 +288,23 @@ impl Captions {
             avcodec_flush_buffers(d.codec);
         }
         self.through = target;
-        self.cues.clear();
-        if let Some(renderer) = &mut self.styled {
-            renderer.clear();
-        }
         self.eof = false;
         Ok(())
     }
 
+    pub(crate) fn gathering_events(&self) -> bool {
+        self.reading_ass_sidecar() || !self.probes.is_empty()
+    }
+
+    fn reading_ass_sidecar(&self) -> bool {
+        self.external && self.styled.is_some()
+    }
+
     pub(crate) fn needs_data(&self, position: Duration) -> bool {
-        !self.eof
-            && !self.bitmap.as_ref().is_some_and(|b| b.buffered(position))
-            && self.through < position.saturating_add(Duration::from_millis(500))
+        self.probe < self.probes.len()
+            || !self.eof
+                && !self.bitmap.as_ref().is_some_and(|b| b.buffered(position))
+                && self.through < position.saturating_add(Duration::from_millis(500))
     }
 
     pub(crate) fn at(&mut self, position: Duration) -> Result<Option<Arc<str>>, String> {
@@ -172,8 +314,21 @@ impl Captions {
             if !self.needs_data(position) {
                 break;
             }
-            self.read_packet(Some(position))?;
+            if let Some(&at) = self.probes.get(self.probe)
+                && (self.eof || self.through >= at.saturating_add(Duration::from_millis(500)))
+            {
+                self.probe += 1;
+                self.start_probe()?;
+                continue;
+            }
+            self.read_packet(Some(position), &mut None)?;
         }
+        if let Some((range, text)) = &self.joined
+            && range.contains(&position)
+        {
+            return Ok(Some(text.clone()));
+        }
+        self.joined = None;
         self.cues.retain(|cue| cue.end > position);
         let mut active = self.cues.iter().filter(|cue| cue.start <= position);
         let Some(first) = active.next() else {
@@ -185,12 +340,30 @@ impl Captions {
                 text.push('\n');
                 text.push_str(&cue.text);
             }
-            return Ok(Some(text.into()));
+            let until = self
+                .cues
+                .iter()
+                .map(|cue| {
+                    if cue.start > position {
+                        cue.start
+                    } else {
+                        cue.end
+                    }
+                })
+                .min()
+                .unwrap_or(position);
+            let text: Arc<str> = text.into();
+            self.joined = Some((position..until, text.clone()));
+            return Ok(Some(text));
         }
         Ok(Some(first.text.clone()))
     }
 
-    fn read_packet(&mut self, position: Option<Duration>) -> Result<(), String> {
+    fn read_packet(
+        &mut self,
+        position: Option<Duration>,
+        script: &mut Option<AssScript>,
+    ) -> Result<(), String> {
         let d = &mut self.stream;
         // SAFETY: av_read_frame owns packet contents until unref. Copy all
         // display text before releasing the decoded subtitle and packet.
@@ -217,6 +390,10 @@ impl Captions {
                 self.through = self.through.max(start);
             }
             if packet.stream_index == d.index
+                && self.probes.get(self.probe).map_or_else(
+                    || start >= self.resume || !self.probes.contains(&start),
+                    |&at| start == at,
+                )
                 && (pts != i64::MIN || self.bitmap.is_some())
                 && packet.size > 0
             {
@@ -233,18 +410,31 @@ impl Captions {
                     } else {
                         Duration::from_micros(sub.pts.saturating_sub(d.origin).max(0) as u64)
                     };
-                    let result = if let Some(position) = position {
-                        bitmap.push(&sub, &*d.codec, at, position)
+                    let start =
+                        at.saturating_add(Duration::from_millis(sub.start_display_time.into()));
+                    // DVD display control sequences carry a stop time relative
+                    // to the packet timestamp. PGS waits for a replacement.
+                    let end = if (*d.codec).codec_id != AV_CODEC_ID_DVD_SUBTITLE {
+                        Duration::MAX
+                    } else if sub.end_display_time > sub.start_display_time
+                        && sub.end_display_time != u32::MAX
+                    {
+                        at.saturating_add(Duration::from_millis(sub.end_display_time.into()))
+                    } else if length > 0 {
+                        at.saturating_add(Duration::from_micros(length as u64))
                     } else {
-                        let start =
-                            at.saturating_add(Duration::from_millis(sub.start_display_time.into()));
+                        Duration::MAX
+                    };
+                    let result = if let Some(position) = position {
+                        bitmap.push(&sub, &*d.codec, start, end, position)
+                    } else {
                         if let Some(last) = self.cues.last_mut() {
-                            last.end = start;
+                            last.end = last.end.min(start);
                         }
                         if sub.num_rects > 0 {
                             self.cues.push(Cue {
                                 start,
-                                end: Duration::MAX,
+                                end,
                                 text: Arc::from("Picture subtitle"),
                                 picture: true,
                             });
@@ -269,20 +459,54 @@ impl Captions {
                             if let Some(renderer) = &mut self.styled {
                                 let offset =
                                     Duration::from_millis(u64::from(sub.start_display_time));
+                                let until = start.saturating_add(end);
+                                if self.external {
+                                    if self.ass_ranges.len() < 100_000
+                                        && self
+                                            .ass_ranges
+                                            .last()
+                                            .is_none_or(|&(_, last)| until > last)
+                                    {
+                                        self.ass_ranges.push((start, until));
+                                    }
+                                    // Avoid growing the libass track with expired
+                                    // dialogue during preroll. Keep its normal pruning.
+                                    if position.is_some_and(|at| until <= at) {
+                                        continue;
+                                    }
+                                }
                                 renderer.push(
                                     event,
                                     start.saturating_add(offset),
                                     end.saturating_sub(offset),
                                 );
-                                continue;
+                                // Keep dialogue for clipboard access alongside the
+                                // visual layer. libass still owns all styled drawing.
                             }
-                            plain_ass(&event.to_string_lossy())
+                            if let Some(ass) = script.as_mut() {
+                                let offset = Duration::from_millis(sub.start_display_time.into());
+                                if ass
+                                    .push(
+                                        event,
+                                        start.saturating_add(offset),
+                                        start.saturating_add(end),
+                                    )
+                                    .is_none()
+                                {
+                                    *script = None;
+                                }
+                            }
+                            plain_ass(
+                                &event.to_string_lossy(),
+                                matches!((*d.codec).codec_id, AV_CODEC_ID_ASS | AV_CODEC_ID_SSA),
+                            )
                         } else if !rect.text.is_null() {
                             CStr::from_ptr(rect.text).to_string_lossy().into_owned()
                         } else {
                             continue;
                         };
                         if !text.trim().is_empty() {
+                            self.joined = None;
                             self.cues.push(Cue {
                                 start: start.saturating_add(Duration::from_millis(u64::from(
                                     sub.start_display_time,
@@ -302,7 +526,11 @@ impl Captions {
     }
 }
 
-fn ass_renderer(stream: &Decoder) -> Result<Option<crate::ass::Renderer>, String> {
+fn ass_renderer(
+    stream: &Decoder,
+    movie: Option<MovieFonts<'_>>,
+    external: bool,
+) -> Result<Option<crate::ass::Renderer>, String> {
     // SAFETY: Header and attachment bytes are borrowed from the open decoder.
     // Only a bounded number of font bytes are copied into the private library.
     unsafe {
@@ -315,43 +543,56 @@ fn ass_renderer(stream: &Decoder) -> Result<Option<crate::ass::Renderer>, String
         }
         let header =
             std::slice::from_raw_parts(codec.subtitle_header, codec.subtitle_header_size as usize);
-        let input = &*stream.input;
-        let mut budget = 32 * 1024 * 1024;
+        // An external ASS decoder sees only the subtitle file. Prefer the
+        // movie's fonts when available, but keep playing if it moved on disk.
+        let container = movie
+            .as_ref()
+            .filter(|m| external && m.read_attachments)
+            .and_then(|m| Decoder::font_attachments(m.path).ok());
+        let input = &*container.as_ref().unwrap_or(stream).input;
         let fonts = (0..input.nb_streams).filter_map(|i| {
             let par = &*(*(*input.streams.add(i as usize))).codecpar;
             if !matches!(par.codec_id, AV_CODEC_ID_TTF | AV_CODEC_ID_OTF)
                 || par.extradata.is_null()
                 || par.extradata_size <= 0
-                || par.extradata_size > budget
             {
                 return None;
             }
-            budget -= par.extradata_size;
             Some(std::slice::from_raw_parts(
                 par.extradata,
                 par.extradata_size as usize,
             ))
         });
-        crate::ass::Renderer::new(header, fonts.take(128)).map(Some)
+        crate::ass::Renderer::new(header, fonts::for_track(fonts, movie.map(|m| m.path))).map(Some)
     }
 }
 
 // FFmpeg emits ASS event fields even for SubRip and mov_text. Keep commas
 // in the last field and render dialogue as plain text.
-fn plain_ass(event: &str) -> String {
+fn plain_ass(event: &str, styled: bool) -> String {
     let text = event.splitn(9, ',').nth(8).unwrap_or(event);
     let mut out = String::new();
-    let mut chars = text.chars().peekable();
+    let mut drawing = false;
+    let mut chars = text.chars();
     while let Some(c) = chars.next() {
         match c {
-            '{' if chars.peek() == Some(&'\\') => {
-                for ch in chars.by_ref() {
-                    if ch == '}' {
-                        break;
+            '{' if styled || chars.as_str().starts_with('\\') => {
+                // Only numeric p tags switch to vector drawing, not pos or pbo.
+                let Some((tags, rest)) = chars.as_str().split_once('}') else {
+                    break;
+                };
+                chars = rest.chars();
+                for tag in tags.split('\\') {
+                    if let Some(mode) = tag
+                        .strip_prefix('p')
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                    {
+                        drawing = mode != 0;
                     }
                 }
             }
-            '\\' if matches!(chars.peek(), Some('N' | 'n' | 'h')) => {
+            _ if drawing => {}
+            '\\' if chars.as_str().starts_with(['N', 'n', 'h']) => {
                 out.push(if chars.next() == Some('h') { ' ' } else { '\n' });
             }
             _ => out.push(c),
@@ -362,8 +603,16 @@ fn plain_ass(event: &str) -> String {
 
 #[test]
 fn ass_plain_text_preserves_commas_and_breaks() {
+    assert_eq!(plain_ass("literal {braces}", false), "literal {braces}");
     assert_eq!(
-        plain_ass(r"0,0,Default,,0,0,0,,{\i1}Hello, world!\N你好"),
+        plain_ass(
+            r"{comment}{\pos(5,6)}字幕{\p1}m 1 1 l 9 9{\p0\i1} text",
+            true
+        ),
+        "字幕 text"
+    );
+    assert_eq!(
+        plain_ass(r"0,0,Default,,0,0,0,,{\i1}Hello, world!\N你好", true),
         "Hello, world!\n你好"
     );
 }

@@ -1,3 +1,5 @@
+mod fields;
+pub(crate) use fields::Phase;
 mod transform;
 use crate::ffmpeg::Decoder;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -13,6 +15,8 @@ pub(crate) type ErrorBuffer = [c_char; ERROR_CAPACITY];
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct VideoFrame {
+    pub(crate) phase: Phase,
+    pub(crate) interlaced: bool,
     pub(crate) pts: i64,
     pub(crate) end: i64,
     pub(crate) width: u32,
@@ -21,23 +25,22 @@ pub(crate) struct VideoFrame {
     pub(crate) orientation: u8,
 }
 
-impl VideoFrame {
-    pub(crate) fn position(&self) -> Duration {
-        Duration::from_micros(self.pts.max(0) as u64)
-    }
-
-    pub(crate) fn ends_at(&self) -> Duration {
-        Duration::from_micros(self.end.max(0) as u64)
-    }
-}
-
 unsafe extern "C" {
-    fn video_open(error: *mut c_char) -> *mut c_void;
+    fn video_device_open(shareable: *mut bool, error: *mut c_char) -> *mut c_void;
+    fn video_device_failed(device: *mut c_void) -> bool;
+    fn video_device_close(device: *mut c_void);
+    fn video_buffered_open(device: *mut c_void) -> *mut c_void;
     fn video_reset(video: *mut c_void);
-    fn video_close(video: *mut c_void);
-    fn video_render(
+    fn video_buffered_close(video: *mut c_void);
+    fn video_warm_field(
         video: *mut c_void,
         frame: *const c_void,
+        transform: *const Transform,
+        adjust: *const crate::placebo::Adjustment,
+    );
+    fn video_render(
+        video: *mut c_void,
+        frame: *const crate::ffmpeg::RenderFrames,
         pixels: *mut u8,
         width: u32,
         height: u32,
@@ -61,24 +64,77 @@ pub(crate) struct RenderContext(Arc<Mutex<Option<Renderer>>>);
 
 struct Renderer {
     handle: NonNull<c_void>,
+    device: Arc<Device>,
     source: Option<std::sync::Weak<()>>,
+    warmed_fields: bool,
 }
 
-// SAFETY: video_open creates a standalone, headless Vulkan device with no
-// window-thread affinity. All native calls (including destruction) are
-// exclusive, and no AVFrame pointer survives video_render.
+// SAFETY: each renderer and its textures are used only under the context lock.
 unsafe impl Send for Renderer {}
+
+struct Device(NonNull<c_void>);
+
+// SAFETY: this headless device has no window-thread affinity. Only devices
+// advertising thread-safe GPU calls enter the shared pool. Private devices
+// have just one renderer and are never published to other contexts.
+unsafe impl Send for Device {}
+unsafe impl Sync for Device {}
+
+// Serialize Vulkan loader startup and teardown without keeping a GPU alive
+// after the last player closes. Imported wgpu devices never enter this pool.
+static DEVICE: Mutex<std::sync::Weak<Device>> = Mutex::new(std::sync::Weak::new());
+
+impl Device {
+    fn retire_if_failed(&self) {
+        // SAFETY: the reporting renderer still owns this device.
+        if unsafe { video_device_failed(self.0.as_ptr()) } {
+            let mut slot = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            // Another window may already have installed a replacement.
+            if std::ptr::eq(slot.as_ptr(), self) {
+                *slot = std::sync::Weak::new();
+            }
+        }
+    }
+
+    fn acquire() -> Result<Arc<Self>, String> {
+        let mut startup = crate::startup::Startup::new();
+        let mut slot = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        startup.mark("device_lock");
+        if let Some(device) = slot.upgrade() {
+            return Ok(device);
+        }
+        let mut error = [0; ERROR_CAPACITY];
+        let mut shareable = false;
+        // SAFETY: both output buffers live through this synchronous call.
+        let raw = unsafe { video_device_open(&mut shareable, error.as_mut_ptr()) };
+        startup.mark("device_create");
+        let device = Arc::new(Self(NonNull::new(raw).ok_or_else(|| error_text(&error))?));
+        if shareable {
+            *slot = Arc::downgrade(&device);
+        }
+        Ok(device)
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _guard = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the last renderer has already released its own resources.
+        unsafe { video_device_close(self.0.as_ptr()) }
+    }
+}
 
 impl Renderer {
     fn create() -> Result<Self, String> {
-        let mut error = [0; ERROR_CAPACITY];
-        // SAFETY: The diagnostic buffer outlives the call.
-        NonNull::new(unsafe { video_open(error.as_mut_ptr()) })
-            .map(|handle| Self {
-                handle,
-                source: None,
-            })
-            .ok_or_else(|| error_text(&error))
+        let device = Device::acquire()?;
+        // SAFETY: the renderer retains the device through video_buffered_close.
+        let handle = unsafe { video_buffered_open(device.0.as_ptr()) };
+        Ok(Self {
+            handle: NonNull::new(handle).ok_or("Could not create the libplacebo video renderer")?,
+            device,
+            source: None,
+            warmed_fields: false,
+        })
     }
 }
 
@@ -103,6 +159,21 @@ impl Video {
         Ok(Self::from_decoder(Decoder::video(path, index)?, context))
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn prefer_videotoolbox(
+        path: &CStr,
+        index: i32,
+        context: RenderContext,
+    ) -> Result<Self, String> {
+        match Decoder::videotoolbox(path, index) {
+            Ok(decoder) => Ok(Self::from_decoder(decoder, context)),
+            Err(error) => {
+                eprintln!("Plico Player: using software decode ({error})");
+                Self::track(path, index, context)
+            }
+        }
+    }
+
     pub(crate) fn from_decoder(decoder: Decoder, context: RenderContext) -> Self {
         Self {
             context,
@@ -111,9 +182,18 @@ impl Video {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_videotoolbox(&self) -> bool {
+        self.decoder.is_videotoolbox()
+    }
+
     pub(crate) fn seek(&mut self, at: Duration) -> Result<(), String> {
         self.decoder.seek(at)
     }
+    pub(crate) fn holds_at(&mut self, frame: VideoFrame, target: Duration) -> Result<bool, String> {
+        self.decoder.holds_at(frame, target)
+    }
+
     pub(crate) fn previous(&mut self, at: Duration) -> Result<Option<VideoFrame>, String> {
         self.decoder.previous(at)
     }
@@ -130,12 +210,45 @@ impl Video {
         self.render_size(frame.transform(geometry), geometry)
     }
 
+    pub(crate) fn warm_fields(&self, frame: VideoFrame, geometry: crate::playback::VideoSettings) {
+        if frame.phase == Phase::Whole {
+            return;
+        }
+        let Ok(mut slot) = self.context.0.lock() else {
+            return;
+        };
+        let Some(renderer) = slot.as_mut() else {
+            return;
+        };
+        if renderer.warmed_fields || !renderer.belongs_to(self) {
+            return;
+        }
+        renderer.warmed_fields = true;
+        let mut transform = frame.transform(geometry);
+        for second in [false, true] {
+            transform.second_field = second;
+            // SAFETY: this decoder owns the displayed frame and the renderer
+            // lock keeps the existing output texture alive throughout both draws.
+            unsafe {
+                video_warm_field(
+                    renderer.handle.as_ptr(),
+                    self.decoder.raw_frame(),
+                    &transform,
+                    &geometry.color.adjustment(),
+                )
+            };
+        }
+    }
+
     pub(crate) fn thumbnail(
         &mut self,
         frame: &VideoFrame,
         geometry: crate::playback::VideoSettings,
     ) -> Result<Bitmap, String> {
-        let mut transform = frame.transform(geometry);
+        let mut transform = frame.transform(crate::playback::VideoSettings {
+            anime4k: Default::default(),
+            ..geometry
+        });
         let [w, h] = transform.size;
         let factor = (320. / w as f64).min(180. / h as f64).min(1.);
         transform.size = [w, h].map(|n| (n as f64 * factor).round().max(1.) as u32);
@@ -150,6 +263,7 @@ impl Video {
         let [width, height] = transform.size;
         let mut pixels = vec![0; width as usize * height as usize * 4];
         let mut error = [0; ERROR_CAPACITY];
+        let frames = self.decoder.render_frames(geometry)?;
         let mut slot = self
             .context
             .0
@@ -167,7 +281,7 @@ impl Video {
         let code = unsafe {
             video_render(
                 renderer.handle.as_ptr(),
-                self.decoder.raw_frame(),
+                &frames,
                 pixels.as_mut_ptr(),
                 width,
                 height,
@@ -177,6 +291,7 @@ impl Video {
             )
         };
         if code < 0 {
+            renderer.device.retire_if_failed();
             *slot = None;
             return Err(error_text(&error));
         }
@@ -215,7 +330,7 @@ impl Drop for Video {
 impl Drop for Renderer {
     fn drop(&mut self) {
         // SAFETY: This is the sole owner of the native handle.
-        unsafe { video_close(self.handle.as_ptr()) }
+        unsafe { video_buffered_close(self.handle.as_ptr()) }
     }
 }
 
@@ -224,9 +339,22 @@ impl Drop for Renderer {
 fn software_decode_and_rewind() {
     let path = std::ffi::CString::new(std::env::var("PLICO_TEST_VIDEO").unwrap()).unwrap();
     assert!(Decoder::audio(&path).unwrap().is_none());
-    let mut video = Video::open(&path).unwrap();
+    check_alternating(Video::open(&path).unwrap(), false);
+}
+
+#[test]
+#[ignore = "run tools/test-video.sh for VideoToolbox on macOS and fallback elsewhere"]
+fn videotoolbox_decode_and_rewind() {
+    let path = std::ffi::CString::new(std::env::var("PLICO_TEST_VIDEO").unwrap()).unwrap();
+    let video = Video::prefer_videotoolbox(&path, -1, Default::default()).unwrap();
+    check_alternating(video, cfg!(target_os = "macos"));
+}
+
+#[cfg(test)]
+fn check_alternating(mut video: Video, hardware: bool) {
     for i in 0..30 {
         let frame = video.next().unwrap().unwrap();
+        assert_eq!(video.decoder.is_videotoolbox(), hardware);
         assert!(frame.ends_at() > frame.position());
         let image = video.render(&frame, Default::default()).unwrap();
         let offset = image.pixels().len() / 2 + image.dimensions()[0] as usize * 2;
@@ -410,6 +538,8 @@ fn portrait_crop() {
 }
 
 #[cfg(test)]
+mod field_tests;
+#[cfg(test)]
 mod hdr_tests;
 
 #[test]
@@ -453,4 +583,40 @@ fn playback_format_matrix() {
         }
     }
     assert!(count > 0 && failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+#[ignore = "tools/test-video.sh supplies alternating frames and libplacebo Vulkan"]
+fn software_decode_and_rewind_concurrent_contexts() {
+    let path = std::ffi::CString::new(std::env::var("PLICO_TEST_VIDEO").unwrap()).unwrap();
+    let mut first = Video::open(&path).unwrap();
+    let frame = first.next().unwrap().unwrap();
+    first.render(&frame, Default::default()).unwrap();
+    let shared = DEVICE.lock().unwrap().clone();
+    let mut others = Vec::new();
+    for _ in 0..3 {
+        let path = path.clone();
+        others.push(std::thread::spawn(move || {
+            let mut video = Video::open(&path).unwrap();
+            let context = video.context.clone();
+            let frame = video.next().unwrap().unwrap();
+            video.render(&frame, Default::default()).unwrap();
+            check_alternating(Video::with_context(&path, context.clone()).unwrap(), false);
+            context
+        }));
+    }
+    let contexts: Vec<_> = others.into_iter().map(|t| t.join().unwrap()).collect();
+    if shared.strong_count() > 0 {
+        for context in &contexts {
+            let slot = context.0.lock().unwrap();
+            assert!(std::sync::Weak::ptr_eq(
+                &shared,
+                &Arc::downgrade(&slot.as_ref().unwrap().device)
+            ));
+        }
+    }
+    drop(contexts);
+    let next = first.next().unwrap().unwrap();
+    let green = first.render(&next, Default::default()).unwrap();
+    assert!(green.pixels()[1] > 200);
 }

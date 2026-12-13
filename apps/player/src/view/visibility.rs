@@ -62,7 +62,7 @@ fn master_switch_remembers_translation_and_never_deselects_tracks() {
     let mut state = Snapshot::default();
     state.primary.track = Some(1);
     state.secondary.track = Some(2);
-    state.secondary.delay_ms = 500;
+    state.secondary.timing.delay_ms = 500;
     state.primary.caption = Some("A".into());
     state.secondary.caption = Some("B".into());
     let mut visibility = Visibility::default();
@@ -74,7 +74,7 @@ fn master_switch_remembers_translation_and_never_deselects_tracks() {
     assert_eq!(state.primary.caption.as_deref(), Some("A"));
     assert!(state.secondary.caption.is_none());
     assert_eq!(state.secondary.track, Some(2));
-    assert_eq!(state.secondary.delay_ms, 500);
+    assert_eq!(state.secondary.timing.delay_ms, 500);
     visibility.toggle(Lane::Primary);
     visibility = visibility.toggled_all(&state);
     assert!(visibility.shows(Lane::Secondary) && visibility.shows(Lane::Primary));

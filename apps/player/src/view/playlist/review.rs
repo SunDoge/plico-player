@@ -55,7 +55,9 @@ impl PlayerView {
         }
         match review.operation {
             Operation::Import { append } => self.install_files(review.batch, append),
-            Operation::Export(path) => self.queue_job(jobs::Job::Export(path, review.batch)),
+            Operation::Export(path) => {
+                self.queue_job(jobs::Job::Export(path, Box::new(review.batch)))
+            }
         }
     }
 

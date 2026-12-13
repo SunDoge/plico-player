@@ -1,6 +1,11 @@
-use super::*;
+use super::{
+    linux::{DESKTOP, REASON, SAVER},
+    *,
+};
 use crate::playback::{Playback, Start, State};
+use std::{collections::HashMap, time::Duration};
 use zbus::zvariant::OwnedValue;
+use zbus::{blocking::connection::Builder, zvariant::OwnedObjectPath};
 
 const HANDLE: &str = "/org/freedesktop/portal/desktop/request/player/test";
 
@@ -77,8 +82,16 @@ fn playback_power_lifecycle() {
     let player = Playback::open(
         &file,
         Start {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             hardware_decode: true,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            keep_awake: Default::default(),
+            web_title: None,
+            web_audio: None,
+            geometry: Default::default(),
+            angle: None,
+            caption_setup: Default::default(),
+            soundtracks: None,
             attachments: Vec::new(),
             retry: None,
             output: None,
@@ -110,6 +123,10 @@ fn playback_power_lifecycle() {
     assert!(rx.try_recv().is_err());
     player.toggle();
     expect(12);
+    player.set_keep_awake(KeepAwake::Never);
+    expect(0);
+    player.set_keep_awake(KeepAwake::Video);
+    expect(12);
     player.toggle();
     expect(0);
     player.seek(Duration::from_millis(2600));
@@ -123,7 +140,15 @@ fn playback_power_lifecycle() {
     expect(0);
 
     let mut music = PlaybackPower::default();
-    music.update(true, false);
+    music.update(KeepAwake::Video, true, false);
+    assert!(music.sender.is_none());
+    music.update(KeepAwake::Playing, true, false);
+    expect(4);
+    music.update(KeepAwake::Playing, true, true);
+    expect(0);
+    expect(12);
+    music.update(KeepAwake::Playing, true, false);
+    expect(0);
     expect(4);
     drop(music);
     expect(0);
@@ -143,10 +168,10 @@ fn playback_power_lifecycle() {
         .unwrap();
     assert!(Lease::acquire(false).is_err());
     let mut video = PlaybackPower::default();
-    video.update(true, true);
+    video.update(KeepAwake::Playing, true, true);
     expect(8);
-    video.update(true, true);
-    video.update(false, true);
+    video.update(KeepAwake::Playing, true, true);
+    video.update(KeepAwake::Playing, false, true);
     expect(0);
 
     portal

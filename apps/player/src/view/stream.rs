@@ -1,7 +1,7 @@
 use super::*;
 
 impl PlayerView {
-    pub(super) fn retry_stream(&mut self) -> bool {
+    pub(super) fn retry_playback(&mut self) -> bool {
         let Some(restore) = self.playback.as_ref().and_then(Playback::retry_point) else {
             return false;
         };
@@ -17,7 +17,7 @@ impl PlayerView {
     pub(super) fn stream_actions(ui: &mut Ui<'_>, pending: &mut Option<Action>, retry: bool) {
         row().gap(8.).align(Align::Center).show(ui, |ui| {
             if retry && button("Retry").primary().show(ui).clicked() {
-                *pending = Some(Action::RetryStream);
+                *pending = Some(Action::RetryPlayback);
             }
             if button("Cancel").show(ui).clicked() {
                 *pending = Some(Action::CancelStream);
@@ -51,4 +51,4 @@ impl PlayerView {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

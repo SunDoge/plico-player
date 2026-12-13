@@ -107,7 +107,7 @@ impl Overlay {
             let y = match self.lane {
                 Lane::Primary => bottom * (1. - zoom) - h * f64::from(self.style.lift) / 100.,
                 // Move the group as one, preserving offsets between styled runs.
-                Lane::Secondary => h * 0.06 - top * zoom,
+                Lane::Secondary => h * (0.06 + f64::from(self.style.lift) / 100.) - top * zoom,
             }
             .max(-top * zoom)
             .min(h - bottom * zoom);

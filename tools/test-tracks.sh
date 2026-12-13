@@ -18,7 +18,7 @@ cat > "$work/chapters" <<'META'
 [CHAPTER]
 TIMEBASE=1/1000
 START=0
-END=5000
+END=4500
 title=Intro
 [CHAPTER]
 TIMEBASE=1/1000

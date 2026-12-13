@@ -14,6 +14,24 @@ pub(super) enum SizeMode {
     Double,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum OnOpen {
+    #[default]
+    Keep,
+    Fit,
+    Actual,
+    Fullscreen,
+}
+
+impl OnOpen {
+    pub const OPTIONS: [(Self, &'static str); 4] = [
+        (Self::Keep, "Keep window size"),
+        (Self::Fit, "Fit to picture"),
+        (Self::Actual, "Actual pixels"),
+        (Self::Fullscreen, "Enter fullscreen"),
+    ];
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PictureArea {
     video: [u32; 2],
@@ -180,4 +198,25 @@ fn mini_retains_long_edge_and_respects_portrait_screen_limit() {
         [450, 800]
     );
     assert_eq!(mini_size([1, 4096], 480, None), [240, 480]);
+}
+
+#[test]
+#[ignore = "tools/test-video.sh"]
+fn video_tools_opening_size_measures_paused_picture_once() {
+    let file = PathBuf::from(std::env::var_os("PLICO_TEST_VIDEO").unwrap());
+    let mut view = PlayerView::default();
+    view.settings.on_open = OnOpen::Fit;
+    view.open(file, Some((Duration::ZERO, false)));
+    crate::view::tests::wait(&mut view, &mut |s| {
+        s.frame.is_some() && s.state == State::Paused
+    });
+    let mut app = plico_tree::TreeTester::with_viewport(view, plico_tree::Size::new(960., 620.));
+    app.frame();
+    app.advance(Duration::from_millis(17));
+    let (area, mode) = app.view().sizing.0.main.take().expect("initial resize");
+    assert_eq!(mode, SizeMode::Fit);
+    assert_eq!(area.size(mode, 1., None), [960, 540]);
+    app.source.request_rebuild();
+    app.advance(Duration::from_millis(17));
+    assert!(app.view().sizing.0.main.get().is_none());
 }

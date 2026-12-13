@@ -137,7 +137,7 @@ impl SharedInput {
     }
 
     pub(crate) fn video(&self) -> Result<Decoder, String> {
-        self.decoder().video_track()
+        self.decoder().video_track(-1)
     }
 
     pub(crate) fn audio(&self, index: i32) -> Result<Decoder, String> {

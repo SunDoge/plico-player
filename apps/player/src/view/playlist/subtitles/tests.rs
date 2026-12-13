@@ -13,7 +13,7 @@ fn matching_requires_unique_titles_and_respects_exact_stems() {
         "b/E01.en.mp4",
         "E010.webm",
     ]));
-    let skipped = list.pair_subtitles(
+    let skipped = list.pair_sidecars(
         0,
         paths(&[
             "a/E01.zh-Hans.srt",
@@ -297,4 +297,63 @@ fn mixed_sidecar_batch_restores_both_lanes() {
     restored.apply(Action::Open(vec![path]));
     wait(&mut restored, both);
     assert_eq!(restored.list.current_subtitles().len(), 2);
+}
+
+#[test]
+fn mixed_xml_and_subtitles_follow_their_occurrences_and_m3u_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let paths: Vec<_> = [
+        "E02.danmaku.XML",
+        "E01.mp4",
+        "E02.zh.srt",
+        "E02.mkv",
+        "E01.xml",
+        "unmatched.xml",
+    ]
+    .map(|name| root.join(name))
+    .into();
+    for path in &paths {
+        std::fs::write(path, []).unwrap();
+    }
+    let mut view = PlayerView::with_files(vec![root.join("E01.mp4")]);
+    view.install_files(paths.into(), true);
+    assert_eq!(view.list.files.len(), 3);
+    assert!(view.load_error.as_ref().unwrap().contains("Skipped 1"));
+    assert_eq!(view.list.danmaku[&1], root.join("E01.xml"));
+    assert_eq!(view.list.danmaku[&2], root.join("E02.danmaku.XML"));
+    view.list.arrange(Arrange::Reverse);
+    assert_eq!(view.list.danmaku[&0], root.join("E02.danmaku.XML"));
+    assert_eq!(view.list.subtitles[&0][0].file, root.join("E02.zh.srt"));
+    assert!(!view.list.danmaku.contains_key(&2));
+    let playlist = root.join("saved.m3u8");
+    files::save(&playlist, &view.list.snapshot()).unwrap();
+    assert!(
+        std::fs::read_to_string(&playlist)
+            .unwrap()
+            .contains("#PLICO-DANMAKU:E01.xml\n")
+    );
+    let restored = files::expand(vec![playlist.clone()]).unwrap();
+    assert_eq!(restored.danmaku, view.list.danmaku);
+    std::fs::remove_file(root.join("E01.xml")).unwrap();
+    let restored = files::expand(vec![playlist]).unwrap();
+    assert_eq!(restored.missing, 1);
+    assert_eq!(restored.danmaku.len(), 1);
+}
+
+#[test]
+fn reject_invalid_danmaku_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bad.m3u");
+    std::fs::write(dir.path().join("v.mp4"), []).unwrap();
+    for data in [
+        "#PLICO-DANMAKU:https://example.org/x.xml\nv.mp4",
+        "#PLICO-DANMAKU:other.srt\nv.mp4",
+        "#PLICO-DANMAKU:a.xml\n#PLICO-DANMAKU:b.xml\nv.mp4",
+        "v.mp4\n#PLICO-DANMAKU:a.xml",
+        "#PLICO-DANMAKU:a.xml\nhttps://example.org/v.mp4",
+    ] {
+        std::fs::write(&file, data).unwrap();
+        assert!(files::expand(vec![file.clone()]).is_err(), "{data}");
+    }
 }

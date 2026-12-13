@@ -21,7 +21,7 @@ def _cargo_impl(ctx):
     )
     return [DefaultInfo(
         executable = launcher,
-        runfiles = ctx.runfiles(files = files),
+        runfiles = ctx.runfiles(files = files + ctx.files.support),
     )]
 
 cargo = rule(
@@ -29,6 +29,7 @@ cargo = rule(
     executable = True,
     attrs = {
         "runner": attr.label(allow_single_file = [".py"]),
+        "support": attr.label_list(allow_files = True),
         "data": attr.label_list(allow_files = True),
         "sdk": attr.label(mandatory = True),
         "_template": attr.label(default = "//tools/bazel:cargo.sh.tpl", allow_single_file = True),

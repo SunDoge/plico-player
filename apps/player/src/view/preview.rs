@@ -146,13 +146,14 @@ impl PlayerView {
             .map(|i| state.tracks.chapters[i].title.as_str());
         let chapter = bookmark.as_deref().or(chapter);
         let video = state.tracks.has_video;
+        let remote = self.path.as_deref().is_some_and(crate::media::is_url);
         let image = if video
             && let Some(path) = &self.path
-            && !crate::media::is_url(path)
+            && (!remote || (self.settings.network_previews && state.tracks.network_previews))
         {
             let now = ui.now();
             let show_at = *self.thumbnails.entered.get_or_insert(now) + Duration::from_millis(90);
-            if now < show_at {
+            if !remote && now < show_at {
                 // Crossing the track on the way to controls shouldn't open a second decoder.
                 ui.request_rebuild_at(show_at);
                 None
@@ -168,12 +169,27 @@ impl PlayerView {
                     } else {
                         Duration::from_millis((at.min(last).as_millis() as u64 / 250) * 250)
                     },
-                    geometry: state.geometry,
+                    // Thumbnails don't upscale. Reuse them across model changes.
+                    geometry: crate::playback::VideoSettings {
+                        anime4k: Default::default(),
+                        ..state.geometry
+                    },
                 };
                 if self.thumbnails.target.is_none_or(|(key, _)| key != request) {
                     self.thumbnails.target = Some((request, now + Duration::from_millis(300)));
                 }
-                if let Some(image) = self.thumbnails.lookup(path, request, &self.wake) {
+                if remote
+                    && let Some((_, deadline)) = self.thumbnails.target
+                    && now < deadline
+                {
+                    // Wait for a stable target before opening another HTTP reader.
+                    // Moving the pointer or leaving the bar interrupts stale I/O.
+                    if let Some(worker) = &self.thumbnails.worker {
+                        worker.request(None);
+                    }
+                    ui.request_rebuild_at(deadline);
+                    self.thumbnails.closest(request, Duration::ZERO)
+                } else if let Some(image) = self.thumbnails.lookup(path, request, &self.wake) {
                     Some(image)
                 } else if let Some((_, deadline)) = self.thumbnails.target
                     && now < deadline

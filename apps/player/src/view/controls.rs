@@ -11,6 +11,12 @@ pub(super) use timing::ClockMode;
 pub(super) struct Volume {
     level: u8,
     muted: bool,
+    #[serde(default = "default_limit")]
+    limit: u8,
+}
+
+fn default_limit() -> u8 {
+    100
 }
 
 impl Default for Volume {
@@ -18,13 +24,30 @@ impl Default for Volume {
         Self {
             level: 100,
             muted: false,
+            limit: default_limit(),
         }
     }
 }
 
 impl Volume {
+    pub(super) const LIMITS: [(u8, &'static str); 3] =
+        [(100, "100%"), (150, "150%"), (200, "200%")];
+
+    pub(super) fn limit(self) -> u8 {
+        self.limit
+    }
+
+    pub(super) fn set_limit(&mut self, limit: u8) {
+        self.limit = if Self::LIMITS.iter().any(|&(n, _)| n == limit) {
+            limit
+        } else {
+            default_limit()
+        };
+        self.level = self.level.min(self.limit);
+    }
+
     pub(super) fn validated(mut self) -> Self {
-        self.level = self.level.min(100);
+        self.set_limit(self.limit);
         self.muted |= self.level == 0;
         self
     }
@@ -37,11 +60,7 @@ impl Volume {
     }
 
     pub(super) fn gain(self) -> f32 {
-        if self.muted {
-            0.
-        } else {
-            f32::from(self.level) / 100.
-        }
+        f32::from(self.level()) / 100.
     }
 
     pub(super) fn toggle(&mut self) {
@@ -52,8 +71,12 @@ impl Volume {
     }
 
     pub(super) fn set(&mut self, level: u8) {
-        self.level = level.min(100);
-        self.muted = self.level == 0;
+        // M restores the last audible level. Relative changes use the
+        // effective level so volume-down while muted cannot unmute.
+        self.muted = level == 0;
+        if !self.muted {
+            self.level = level.min(self.limit);
+        }
     }
 
     pub(super) fn step(self, up: bool) -> u8 {
@@ -61,7 +84,39 @@ impl Volume {
     }
 
     pub(super) fn adjusted(self, delta: i16) -> u8 {
-        (i16::from(self.level) + delta).clamp(0, 100) as u8
+        i16::from(self.level())
+            .saturating_add(delta)
+            .clamp(0, self.limit.into()) as u8
+    }
+}
+
+pub(super) fn loop_tool(
+    state: &Snapshot,
+    range: Option<(Duration, Duration)>,
+) -> Option<VideoTool> {
+    let (a, b) = range?;
+    state
+        .seekable
+        .then_some(if state.region == crate::playback::Loop::Range(a, b) {
+            VideoTool::ClearLoop
+        } else {
+            VideoTool::LoopRange(a, b)
+        })
+}
+
+#[component]
+pub(super) fn loop_button(
+    ui: &mut Ui<'_>,
+    tool: Option<VideoTool>,
+    labels: [&'static str; 2],
+) -> Option<Action> {
+    let active = matches!(tool, Some(VideoTool::ClearLoop));
+    let button = icon_button(labels[usize::from(active)], &REPEAT).disabled(tool.is_none());
+    let button = if active { button.primary() } else { button };
+    if button.show(ui).clicked() {
+        tool.map(Action::Tool)
+    } else {
+        None
     }
 }
 
@@ -236,8 +291,8 @@ impl PlayerView {
             self.pending = Some(Action::Mute);
         }
         if width >= 640. {
-            let mut level = f64::from(volume.level);
-            if slider("Volume", &mut level, 0.0..=100.)
+            let mut level = f64::from(volume.level());
+            if slider("Volume", &mut level, 0.0..=f64::from(volume.limit()))
                 .step(1.)
                 .width(if width < 760. { 76. } else { 100. })
                 .height(32.)

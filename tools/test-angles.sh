@@ -5,11 +5,15 @@ set -euo pipefail
 work=$(mktemp -d)
 export PLICO_TEST_ANGLES="$work/angles.mkv"
 export PLICO_TEST_APP_DATA_ROOT="$work/data"
-export PULSE_SINK="plico_angles_$$"
-module=$(pactl load-module module-null-sink sink_name="$PULSE_SINK" rate=48000 channels=2)
-trap 'pactl unload-module "$module" || true; rm -rf "$work"' EXIT
-export ALSA_CONFIG_PATH="$work/alsa"
-printf '<confdir:alsa.conf>\npcm.!default { type pulse device "%s" }\n' "$PULSE_SINK" >"$ALSA_CONFIG_PATH"
+if [[ $(uname) == Darwin ]]; then
+    trap 'rm -rf "$work"' EXIT
+else
+    export PULSE_SINK="plico_angles_$$"
+    module=$(pactl load-module module-null-sink sink_name="$PULSE_SINK" rate=48000 channels=2)
+    trap 'pactl unload-module "$module" || true; rm -rf "$work"' EXIT
+    export ALSA_CONFIG_PATH="$work/alsa"
+    printf '<confdir:alsa.conf>\npcm.!default { type pulse device "%s" }\n' "$PULSE_SINK" >"$ALSA_CONFIG_PATH"
+fi
 ffmpeg -loglevel error -f lavfi -i color=red:s=640x360:r=24:d=12 \
     -f lavfi -i color=lime:s=480x270:r=24:d=12 \
     -f lavfi -i color=blue:s=320x180:r=24:d=12 \

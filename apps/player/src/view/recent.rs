@@ -61,7 +61,7 @@ pub(super) fn panel(
                 }
                 let (selected, moved) = search::cursor(ui, rows.len(), changed, input.navigation());
                 if input.submitted() {
-                    action = Some(Action::Open(vec![rows[selected].0.clone()]));
+                    action = Some(Action::OpenRecent(rows[selected].0.clone()));
                 }
                 let reveal = (changed || moved).then_some(selected);
                 virtual_list_fill(ui, rows.len(), 62., reveal, |ui, i| {
@@ -130,7 +130,13 @@ fn entry(
                 })
                 .clicked()
             {
-                action = Some(Action::Open(vec![path.to_owned()]));
+                action = Some(Action::OpenRecent(path.to_owned()));
+            }
+            if controls::icon_button(location::REVEAL, &crate::icons::FOLDER_OPEN)
+                .show(ui)
+                .clicked()
+            {
+                action = Some(Action::File(location::Operation::Reveal, path.to_owned()));
             }
             if controls::icon_button("Remove from recent files", &crate::icons::X)
                 .show(ui)
@@ -181,10 +187,14 @@ mod tests {
         app.press_key("ArrowDown");
         app.press_key("Enter");
         assert!(
-            matches!(&app.view().1, Some(Action::Open(paths)) if paths == &[root.join("A/Film.mkv")])
+            matches!(&app.view().1, Some(Action::OpenRecent(path)) if path == &root.join("A/Film.mkv"))
         );
         app.click("Clear search");
         app.type_text("mkv StudioBravo");
+        app.click(location::REVEAL);
+        assert!(
+            matches!(&app.view().1, Some(Action::File(location::Operation::Reveal, path)) if path == &root.join("StudioBravo/Film.mkv"))
+        );
         app.click("Remove from recent files");
         assert!(
             matches!(&app.view().1, Some(Action::Forget(path)) if path == &root.join("StudioBravo/Film.mkv"))

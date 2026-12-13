@@ -1,4 +1,5 @@
 use crate::{
+    ffmpeg::{Decoder, Source, StreamIo},
     native::{Video, VideoFrame},
     playback::VideoSettings,
 };
@@ -27,6 +28,7 @@ impl Request {
 #[derive(Default)]
 struct Mailbox {
     wanted: Option<Request>,
+    active: Option<Arc<StreamIo>>,
     ready: Option<(Request, Bitmap)>,
 }
 
@@ -38,6 +40,7 @@ pub(super) struct Worker {
 
 impl Worker {
     pub fn start(path: &Path, wake: Option<plico_desktop::WakeCallback>) -> Option<Self> {
+        let remote = crate::media::is_url(path);
         let path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
         let slot = Arc::new(Mutex::new(Mailbox::default()));
         let inbox = slot.clone();
@@ -45,6 +48,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("player-thumbnail".into())
             .spawn(move || {
+                let mut network = remote.then(|| Arc::new(StreamIo::new(|_| {})));
                 let mut video = None;
                 let mut index = None;
                 let mut cursor = None;
@@ -62,41 +66,63 @@ impl Worker {
                     }
                     // A newer pointer move can arrive between recv and locking the slot.
                     let request = {
-                        let state = inbox.lock().unwrap();
+                        let mut state = inbox.lock().unwrap();
                         let _ = rx.try_recv();
+                        if state.wanted.is_some() {
+                            state.active = network.clone();
+                        }
                         state.wanted
                     };
                     let Some(request) = request else {
                         continue;
                     };
-                    if video.is_none() || index != Some(request.index) {
-                        let Ok(open) = Video::track(&path, request.index, context.clone()) else {
-                            eprintln!("Timeline thumbnails unavailable for this file");
-                            continue;
+                    let result = (|| {
+                        if video.is_none() || index != Some(request.index) {
+                            let open = if let Some(io) = &network {
+                                let source = Source {
+                                    path: &path,
+                                    io: Some(io),
+                                };
+                                Video::from_decoder(
+                                    Decoder::network_preview(source, request.index)?,
+                                    context.clone(),
+                                )
+                            } else {
+                                Video::track(&path, request.index, context.clone())?
+                            };
+                            cursor = None;
+                            index = Some(request.index);
+                            video = Some(open);
+                        }
+                        // Finish one local sample while scrubbing. A remote sample
+                        // has a dwell timer and can be abandoned on pointer motion.
+                        let current = || {
+                            inbox
+                                .lock()
+                                .unwrap()
+                                .wanted
+                                .is_some_and(|r| request.same_view(r))
                         };
-                        cursor = None;
-                        index = Some(request.index);
-                        video = Some(open);
-                    }
-                    // Finish one sample while scrubbing. Cancelling every seek on
-                    // pointer motion can starve the preview until the mouse stops.
-                    let current = || {
-                        inbox
-                            .lock()
-                            .unwrap()
-                            .wanted
-                            .is_some_and(|r| request.same_view(r))
-                    };
-                    if let Ok(Some(image)) =
                         decode(video.as_mut().unwrap(), &mut cursor, request, current)
+                    })();
+                    let mut slot = inbox.lock().unwrap();
+                    let interrupted = slot.active.take().is_none() && remote;
+                    if remote && (interrupted || result.is_err()) {
+                        // FFmpeg may retain an interrupt error on its AVIOContext.
+                        // Drop it off the UI lock and start clean on the next hover.
+                        drop(slot);
+                        video = None;
+                        cursor = None;
+                        network = Some(Arc::new(StreamIo::new(|_| {})));
+                        continue;
+                    }
+                    if let Ok(Some(image)) = result
+                        && slot.wanted.is_some_and(|r| request.same_view(r))
                     {
-                        let mut slot = inbox.lock().unwrap();
-                        if slot.wanted.is_some_and(|r| request.same_view(r)) {
-                            slot.ready = Some((request, image));
-                            drop(slot);
-                            if let Some(wake) = &wake {
-                                wake();
-                            }
+                        slot.ready = Some((request, image));
+                        drop(slot);
+                        if let Some(wake) = &wake {
+                            wake();
                         }
                     }
                 }
@@ -113,6 +139,9 @@ impl Worker {
         let mut slot = self.slot.lock().unwrap();
         if slot.wanted == request {
             return;
+        }
+        if let Some(io) = slot.active.take() {
+            io.cancel();
         }
         slot.wanted = request;
         if request.is_some() {
@@ -144,9 +173,10 @@ fn decode(
     // Only the current decoder frame can be rendered. Taking the cursor
     // invalidates it on a failed seek, cancellation, or an early EOF.
     match cursor.take() {
-        Some(frame) if (frame.position()..frame.ends_at()).contains(&request.at) => {
+        Some(frame) if request.at >= frame.position() && video.holds_at(frame, request.at)? => {
             *cursor = Some(frame);
-            return video.thumbnail(&frame, request.geometry).map(Some);
+            let field = frame.at(request.geometry.deinterlace, request.at);
+            return video.thumbnail(&field, request.geometry).map(Some);
         }
         Some(frame)
             if request.at >= frame.ends_at()
@@ -155,9 +185,10 @@ fn decode(
     }
     while current() {
         let Some(frame) = video.next()? else { break };
-        if frame.ends_at() > request.at && current() {
+        if video.holds_at(frame, request.at)? && current() {
             *cursor = Some(frame);
-            return video.thumbnail(&frame, request.geometry).map(Some);
+            let field = frame.at(request.geometry.deinterlace, request.at);
+            return video.thumbnail(&field, request.geometry).map(Some);
         }
     }
     Ok(None)

@@ -176,7 +176,7 @@ bool video_check_direct_input(pl_gpu gpu, const struct pl_frame *mapped, const A
     return true;
 }
 
-int video_vulkan_render(struct vulkan_video *native, const AVFrame *frame, uint64_t revision,
+int video_vulkan_render(struct vulkan_video *native, const struct player_frames *frames, uint64_t revision,
                 const struct player_transform *transform,
                 const struct pl_color_adjustment *adjust)
 {
@@ -188,7 +188,7 @@ int video_vulkan_render(struct vulkan_video *native, const AVFrame *frame, uint6
         .qf = VK_QUEUE_FAMILY_IGNORED,
         .semaphore = { native->consumed, revision },
     ));
-    if (!video_draw(&native->video, target, frame, true, transform, adjust))
+    if (!video_draw(&native->video, target, frames, true, transform, adjust))
         return 0;
     if (!pl_vulkan_hold_ex(gpu, pl_vulkan_hold_params(
         .tex = target,

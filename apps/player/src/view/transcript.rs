@@ -1,7 +1,8 @@
-//! On-demand local subtitle index. Reading the film must not disturb the
-//! playback demuxer, block a frame or start a second network transfer.
+//! A separate reader indexes subtitles on demand. Only explicit confirmation
+//! for the current track revision may start a network scan.
 use super::*;
-use crate::ffmpeg::{Captions, Cue};
+use crate::ffmpeg::{Captions, Cue, Source, StreamIo};
+use crate::subtitles::{Mark, Timing};
 use std::{
     ffi::CString,
     sync::{
@@ -12,6 +13,7 @@ use std::{
     thread::JoinHandle,
 };
 
+mod ass;
 mod export;
 pub(super) use export::Srt;
 mod panel;
@@ -19,9 +21,10 @@ mod panel;
 mod tests;
 
 struct Job {
+    network: Option<Arc<StreamIo>>,
     cancel: Arc<AtomicBool>,
     worker: JoinHandle<()>,
-    rx: mpsc::Receiver<Result<Vec<Cue>, String>>,
+    rx: mpsc::Receiver<Result<crate::ffmpeg::Indexed, String>>,
 }
 
 #[derive(Default)]
@@ -42,6 +45,8 @@ struct Step {
 enum Scan {
     #[default]
     Idle,
+    Confirm(Option<String>),
+    Requested,
     Reading(Job),
     Ready,
     Failed(String),
@@ -49,26 +54,26 @@ enum Scan {
 
 #[derive(Default)]
 struct Index {
+    track: Option<usize>,
     revision: u64,
     scan: Scan,
     cues: Arc<Vec<Cue>>,
+    script: Option<Arc<crate::ffmpeg::AssScript>>,
     query: String,
     matches: Vec<usize>,
+    calibration: Calibration,
 }
 
-fn shifted(time: Duration, delay: i32) -> Duration {
-    let delta = Duration::from_millis(delay.unsigned_abs().into());
-    if delay < 0 {
-        time.saturating_sub(delta)
-    } else {
-        time.saturating_add(delta)
-    }
-}
+mod calibration;
+use calibration::Calibration;
 
 impl Index {
     fn cancel(&mut self, stopping: &mut Vec<JoinHandle<()>>) {
         if let Scan::Reading(job) = &self.scan {
             job.cancel.store(true, Ordering::Relaxed);
+            if let Some(io) = &job.network {
+                io.cancel();
+            }
             self.finish(Scan::Idle, stopping);
         }
     }
@@ -91,10 +96,16 @@ impl Index {
             .track
             .and_then(|i| state.tracks.subtitles.get(i))
             .ok_or("Select a subtitle track first")?;
+        let remote = track.external.is_none() && crate::media::is_url(path);
+        if remote && !matches!(self.scan, Scan::Requested) {
+            self.scan = Scan::Confirm(None);
+            return Ok(());
+        }
+        let network = remote.then(|| Arc::new(StreamIo::new(|_| {})));
+        let io = network.clone();
+        let download = track.download.clone();
         let path = if let Some(external) = &track.external {
             external.clone()
-        } else if crate::media::is_url(path) {
-            return Err("Use a local subtitle file to search this stream".into());
         } else {
             CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?
         };
@@ -106,7 +117,16 @@ impl Index {
         let worker = std::thread::Builder::new()
             .name("subtitle-index".into())
             .spawn(move || {
-                let result = Captions::index(&path, index, charset, &token);
+                let _keep_download = download;
+                let result = Captions::index_source(
+                    Source {
+                        path: &path,
+                        io: io.as_ref(),
+                    },
+                    index,
+                    charset,
+                    &token,
+                );
                 if tx.send(result).is_ok()
                     && let Some(wake) = wake
                 {
@@ -114,7 +134,12 @@ impl Index {
                 }
             })
             .map_err(|e| e.to_string())?;
-        self.scan = Scan::Reading(Job { worker, rx, cancel });
+        self.scan = Scan::Reading(Job {
+            worker,
+            rx,
+            cancel,
+            network,
+        });
         Ok(())
     }
 
@@ -131,21 +156,21 @@ impl Index {
         &self,
         at: Duration,
         forward: bool,
-        delay: i32,
+        timing: Timing,
         duration: Option<Duration>,
         filtered: bool,
     ) -> Option<Duration> {
         let indices = filtered.then_some(self.matches.as_slice());
         let start = |i: usize| {
             let index = indices.map_or(i, |rows| rows[i]);
-            shifted(self.cues[index].start, delay)
+            timing.media(self.cues[index].start)
         };
         let count = indices.map_or(self.cues.len(), <[usize]>::len);
         let split = |time| match indices {
-            Some(rows) => rows.partition_point(|&i| shifted(self.cues[i].start, delay) < time),
+            Some(rows) => rows.partition_point(|&i| timing.media(self.cues[i].start) < time),
             None => self
                 .cues
-                .partition_point(|cue| shifted(cue.start, delay) < time),
+                .partition_point(|cue| timing.media(cue.start) < time),
         };
         // Group simultaneous lines. A second press near the start must not
         // skip the preceding cue even when it lasts less than 300 ms.
@@ -198,13 +223,29 @@ impl Transcript {
     }
 
     fn sync(&mut self, state: &Snapshot, stopping: &mut Vec<JoinHandle<()>>) -> Lane {
+        // Keep a completed index and its search query with the reader, even
+        // when a subsequent track change arrived before the next UI frame.
+        if (state.primary.revision != 0 && state.primary.revision == self.indices[1].revision)
+            || (state.secondary.revision != 0
+                && state.secondary.revision == self.indices[0].revision)
+        {
+            self.indices.swap(0, 1);
+        }
         let active = self.active(state);
         for lane in [Lane::Primary, Lane::Secondary] {
             let index = &mut self.indices[lane as usize];
             let revision = state.subtitle(lane).revision;
             if index.revision != revision {
                 index.cancel(stopping);
+                let track = state.subtitle(lane).track;
+                let query = if track.is_some() && index.track == track {
+                    std::mem::take(&mut index.query)
+                } else {
+                    String::new()
+                };
                 *index = Index {
+                    track,
+                    query,
                     revision,
                     ..Default::default()
                 };
@@ -250,8 +291,18 @@ impl PlayerView {
         let subtitle = state.subtitle(lane);
         let Some(path) = &self.path else { return };
         let t = &mut self.transcript.indices[lane as usize];
+        if let Scan::Reading(job) = &t.scan
+            && job.network.is_some()
+            && (!browsing || job.cancel.load(Ordering::Relaxed))
+        {
+            t.cancel(&mut self.stopping);
+            t.scan = Scan::Confirm(None);
+            self.transcript.cancel_step();
+            self.refresh = true;
+            return;
+        }
         if (browsing || self.transcript.pending.is_some())
-            && matches!(t.scan, Scan::Idle)
+            && matches!(t.scan, Scan::Idle | Scan::Requested)
             && subtitle.track.is_some()
             && state.seekable
         {
@@ -267,11 +318,13 @@ impl PlayerView {
                 Err(_) => Err("Subtitle reader stopped".into()),
             };
             let next = match result {
-                Ok(cues) => {
-                    t.cues = Arc::new(cues);
+                Ok(index) => {
+                    t.script = index.script.map(Arc::new);
+                    t.cues = Arc::new(index.cues);
                     t.filter();
                     Scan::Ready
                 }
+                Err(error) if job.network.is_some() => Scan::Confirm(Some(error)),
                 Err(error) => Scan::Failed(error),
             };
             t.finish(next, &mut self.stopping);
@@ -281,7 +334,7 @@ impl PlayerView {
             if let Some(target) = t.adjacent(
                 step.at,
                 step.forward,
-                subtitle.delay_ms,
+                subtitle.timing,
                 state.duration,
                 false,
             ) {
@@ -289,7 +342,7 @@ impl PlayerView {
                     playback.seek(target);
                 }
                 self.seek_preview = None;
-            } else if matches!(t.scan, Scan::Failed(_)) {
+            } else if matches!(t.scan, Scan::Failed(_) | Scan::Confirm(_)) {
                 self.panel = Some(Panel::Transcript);
             }
             self.refresh = true;

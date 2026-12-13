@@ -1,3 +1,4 @@
+mod anime4k;
 mod capture;
 pub(crate) use capture::capture;
 mod device;
@@ -111,6 +112,10 @@ impl RemoteVideo {
         self.with_video(move |video| video.seek(at))
     }
 
+    pub(crate) fn holds_at(&mut self, frame: VideoFrame, target: Duration) -> Result<bool, String> {
+        self.with_video(move |video| video.holds_at(frame, target))
+    }
+
     pub(crate) fn previous(&mut self, at: Duration) -> Result<Option<VideoFrame>, String> {
         self.with_video(move |video| video.previous(at))
     }
@@ -163,3 +168,6 @@ impl RemoteVideo {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod anime4k_probe;

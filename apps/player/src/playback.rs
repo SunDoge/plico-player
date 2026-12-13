@@ -9,15 +9,24 @@ use std::{
 use plico::Bitmap;
 use snafu::Snafu;
 
+mod caption_setup;
 pub(crate) mod crop;
+pub(crate) use caption_setup::CaptionSetup;
 mod retry;
+mod soundtracks;
+mod track_match;
 pub(crate) use retry::Retry;
+pub(crate) use soundtracks::Soundtracks;
+pub(crate) use track_match::VideoChoice;
+use track_match::embedded_track;
 mod zoom;
 pub(crate) use zoom::{Navigation, Zoom};
 mod tools;
 mod video;
 mod worker;
-pub(crate) use tools::{Aspect, ColorControls, Loop, ToneMap, VideoSettings, VideoTool};
+pub(crate) use tools::{
+    Anime4k, Aspect, ColorControls, Deinterlace, Loop, ToneMap, VideoSettings, VideoTool,
+};
 
 mod speed;
 pub(crate) use speed::Speed;
@@ -61,24 +70,29 @@ pub(crate) struct VideoStats {
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
     pub(crate) state: State,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) seek_serial: u64,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) stopped: bool,
     pub(crate) geometry: VideoSettings,
     pub(crate) region: Loop,
+    pub(crate) seek_targets: [Option<Duration>; 2],
     pub(crate) speed: Speed,
     pub(crate) wants_playback: bool,
     pub(crate) resume_after_failure: bool,
+    pub(crate) input_open_failed: bool,
     pub(crate) buffering: bool,
     pub(crate) position: Duration,
     pub(crate) duration: Option<Duration>,
     pub(crate) seekable: bool,
     pub(crate) frame: Option<Picture>,
+    #[cfg(target_os = "macos")]
+    pub(crate) videotoolbox: bool,
     pub(crate) video_stats: VideoStats,
     pub(crate) error: Option<String>,
     pub(crate) tracks: Arc<crate::ffmpeg::Tracks>,
     pub(crate) audio: Option<i32>,
+    pub(crate) replay_levels: crate::ffmpeg::ReplayLevels,
     pub(crate) output: crate::audio::OutputId,
     pub(crate) disconnected: bool,
     pub(crate) primary: Subtitle,
@@ -102,6 +116,16 @@ impl Snapshot {
         self.primary.track.is_some() || self.secondary.track.is_some()
     }
 
+    pub(crate) fn external_subtitle_revision(&self, lane: Lane) -> Option<u64> {
+        let sub = self.subtitle(lane);
+        let track = self.tracks.subtitles.get(sub.track?)?;
+        (track.external.is_some() && track.download.is_none()).then_some(sub.revision)
+    }
+
+    pub(crate) fn dual_subtitles(&self) -> bool {
+        self.primary.track.is_some() && self.secondary.track.is_some()
+    }
+
     pub(crate) fn can_sync_audio(&self) -> bool {
         self.seekable && self.tracks.has_video && self.audio.is_some()
     }
@@ -122,8 +146,16 @@ pub(crate) enum Error {
 }
 
 pub(crate) struct Start {
-    #[cfg(target_os = "linux")]
+    pub angle: Option<VideoChoice>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub keep_awake: KeepAwake,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub hardware_decode: bool,
+    pub web_title: Option<String>,
+    pub web_audio: Option<std::path::PathBuf>,
+    pub geometry: VideoSettings,
+    pub caption_setup: CaptionSetup,
+    pub soundtracks: Option<Soundtracks>,
     pub attachments: Vec<Attachment>,
     pub retry: Option<Arc<Retry>>,
     pub output: crate::audio::OutputId,
@@ -139,39 +171,76 @@ pub(crate) struct Start {
 }
 
 enum Command {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    KeepAwake(KeepAwake),
     Navigate(Navigation),
     Tool(VideoTool),
     Play(Option<bool>),
     Hidden(bool),
     RewindAndStop,
-    Seek(Duration),
+    Seek(SeekRequest),
     Gain(f32),
     Mix(crate::audio::Mix),
     Equalizer(crate::audio::Equalizer),
     Speed(Speed),
     Video(i32),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     HardwareDecode(bool),
     Audio(Option<i32>),
     Output(crate::audio::OutputId),
     Subtitle(Lane, Option<usize>),
+    SwapSubtitles,
+    ReloadSubtitle(Lane, u64),
+    WatchSubtitles(Option<std::sync::Weak<mpsc::Sender<Command>>>),
+    SubtitleEdited(Arc<()>),
     Charset(Lane, usize, crate::subtitles::Charset),
-    CycleSubtitle,
-    CaptionStyle(crate::subtitles::Style),
+    Cycle(TrackCycle),
+    CaptionStyle(crate::subtitles::Styles),
     Delay(Lane, Option<i32>),
     SyncSubtitle {
         lane: Lane,
         revision: u64,
-        delay_ms: i32,
+        timing: crate::subtitles::Timing,
     },
     AudioDelay(Option<i32>),
     Attach(Attachment),
+    OnlineSubtitle(Lane, tempfile::TempPath),
     AttachAudio(std::path::PathBuf),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrackCycle {
+    Audio,
+    Subtitle(Lane),
+}
+
+#[derive(Clone, Copy)]
+enum SeekRequest {
+    To(Duration),
+    Back,
+    Forward,
+}
+
+pub(crate) enum Feedback {
+    SkippedFile,
+    AngleUnavailable,
+    Track(TrackCycle),
+    Position(Duration),
+}
+
+#[derive(Default)]
+pub(crate) struct Update {
+    pub feedback: Option<Feedback>,
+    pub attached: Vec<Attachment>,
+    pub audio_changed: bool,
+    pub geometry_changed: bool,
+    pub angle_changed: bool,
+    pub captions_changed: [bool; 2],
 }
 
 #[derive(Default)]
 struct Events {
-    attached: Vec<Attachment>,
+    update: Update,
     snapshot: Snapshot,
     dirty: bool,
     wake: Option<plico_desktop::WakeCallback>,
@@ -182,7 +251,7 @@ pub(crate) struct Playback {
     retry: Option<Arc<Retry>>,
     io: Option<Arc<crate::ffmpeg::StreamIo>>,
     worker: std::thread::JoinHandle<()>,
-    tx: mpsc::Sender<Command>,
+    tx: Arc<mpsc::Sender<Command>>,
     events: Arc<Mutex<Events>>,
 }
 
@@ -237,19 +306,14 @@ impl Playback {
                     #[cfg(target_os = "linux")]
                     remote,
                 ) {
-                    publish(&updates, |snapshot| {
-                        snapshot.state = State::Failed;
-                        snapshot.resume_after_failure = snapshot.wants_playback;
-                        snapshot.wants_playback = false;
-                        snapshot.error = Some(error);
-                    });
+                    fail(&updates, error, false);
                 }
             })
             .map_err(|source| Error::Worker { source })?;
         Ok(Self {
             initial_position,
             retry,
-            tx,
+            tx: Arc::new(tx),
             events,
             worker,
             io,
@@ -276,9 +340,9 @@ impl Playback {
         self.events.lock().unwrap().wake = Some(wake);
     }
 
-    pub(crate) fn take_update(&self) -> Option<Vec<Attachment>> {
+    pub(crate) fn take_update(&self) -> Option<Update> {
         let mut events = self.events.lock().unwrap();
-        std::mem::take(&mut events.dirty).then(|| std::mem::take(&mut events.attached))
+        std::mem::take(&mut events.dirty).then(|| std::mem::take(&mut events.update))
     }
 
     pub(crate) fn navigate(&self, delta: Navigation) {
@@ -305,15 +369,28 @@ impl Playback {
         let _ = self.tx.send(Command::Play(None));
     }
 
+    pub(crate) fn retrace(&self, forward: bool) {
+        let _ = self.tx.send(Command::Seek(if forward {
+            SeekRequest::Forward
+        } else {
+            SeekRequest::Back
+        }));
+    }
+
     pub(crate) fn seek(&self, position: Duration) {
-        let _ = self.tx.send(Command::Seek(position));
+        let _ = self.tx.send(Command::Seek(SeekRequest::To(position)));
     }
 
     pub(crate) fn output(&self, device: crate::audio::OutputId) {
         let _ = self.tx.send(Command::Output(device));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn set_keep_awake(&self, mode: KeepAwake) {
+        let _ = self.tx.send(Command::KeepAwake(mode));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn set_hardware_decode(&self, enabled: bool) {
         let _ = self.tx.send(Command::HardwareDecode(enabled));
     }
@@ -327,6 +404,10 @@ impl Playback {
 
     pub(crate) fn attach_audio(&self, path: std::path::PathBuf) {
         let _ = self.tx.send(Command::AttachAudio(path));
+    }
+
+    pub(crate) fn online_subtitle(&self, lane: Lane, path: tempfile::TempPath) {
+        let _ = self.tx.send(Command::OnlineSubtitle(lane, path));
     }
 
     pub(crate) fn attach(&self, lane: Lane, path: std::path::PathBuf) {
@@ -343,16 +424,35 @@ impl Playback {
         let _ = self.tx.send(Command::Delay(lane, delta_ms));
     }
 
-    pub(crate) fn sync_subtitle(&self, lane: Lane, revision: u64, delay_ms: i32) {
+    pub(crate) fn sync_subtitle(
+        &self,
+        lane: Lane,
+        revision: u64,
+        timing: crate::subtitles::Timing,
+    ) {
         let _ = self.tx.send(Command::SyncSubtitle {
             lane,
             revision,
-            delay_ms,
+            timing,
         });
     }
 
-    pub(crate) fn cycle_subtitle(&self) {
-        let _ = self.tx.send(Command::CycleSubtitle);
+    pub(crate) fn watch_subtitles(&self, enabled: bool) {
+        // A live watcher must not keep a stopped worker's channel open.
+        let sender = enabled.then(|| Arc::downgrade(&self.tx));
+        let _ = self.tx.send(Command::WatchSubtitles(sender));
+    }
+
+    pub(crate) fn reload_subtitle(&self, lane: Lane, revision: u64) {
+        let _ = self.tx.send(Command::ReloadSubtitle(lane, revision));
+    }
+
+    pub(crate) fn swap_subtitles(&self) {
+        let _ = self.tx.send(Command::SwapSubtitles);
+    }
+
+    pub(crate) fn cycle_track(&self, track: TrackCycle) {
+        let _ = self.tx.send(Command::Cycle(track));
     }
 
     pub(crate) fn charset(&self, lane: Lane, track: usize, charset: crate::subtitles::Charset) {
@@ -367,7 +467,7 @@ impl Playback {
         let _ = self.tx.send(Command::Speed(speed));
     }
 
-    pub(crate) fn set_caption_style(&self, style: crate::subtitles::Style) {
+    pub(crate) fn set_caption_style(&self, style: crate::subtitles::Styles) {
         let _ = self.tx.send(Command::CaptionStyle(style));
     }
 
@@ -382,6 +482,16 @@ impl Playback {
     pub(crate) fn set_gain(&self, gain: f32) {
         let _ = self.tx.send(Command::Gain(gain));
     }
+}
+
+fn fail(updates: &Mutex<Events>, error: String, input_open_failed: bool) {
+    publish(updates, |snapshot| {
+        snapshot.state = State::Failed;
+        snapshot.resume_after_failure = snapshot.wants_playback;
+        snapshot.wants_playback = false;
+        snapshot.input_open_failed = input_open_failed;
+        snapshot.error = Some(error);
+    });
 }
 
 fn publish(events: &Mutex<Events>, apply: impl FnOnce(&mut Snapshot)) {
@@ -401,4 +511,12 @@ fn publish_event(events: &Mutex<Events>, apply: impl FnOnce(&mut Events)) {
     if let Some(wake) = wake {
         wake();
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum KeepAwake {
+    #[default]
+    Playing,
+    Video,
+    Never,
 }

@@ -1,4 +1,8 @@
+mod family;
+pub(crate) use family::Family;
+mod timing;
 use plico::Bitmap;
+pub(crate) use timing::{Mark, Timing};
 
 pub(crate) type Charset = Option<&'static encoding_rs::Encoding>;
 
@@ -38,6 +42,8 @@ pub(crate) struct Style {
     pub scale: u16,
     pub lift: u16,
     pub ink: Ink,
+    pub family: Family,
+    pub bold: bool,
     pub backdrop: Backdrop,
 }
 
@@ -47,7 +53,39 @@ impl Default for Style {
             scale: 100,
             lift: 0,
             ink: Ink::White,
+            family: Family::default(),
+            bold: true,
             backdrop: Backdrop::Box,
+        }
+    }
+}
+
+/// Keep the original flat primary fields in saved settings. A missing
+/// secondary style follows the primary, except for its bottom offset.
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Styles {
+    #[serde(flatten)]
+    pub primary: Style,
+    pub secondary: Option<Style>,
+}
+
+impl Styles {
+    pub fn for_lane(self, lane: Lane) -> Style {
+        match lane {
+            Lane::Primary => self.primary,
+            Lane::Secondary => self.secondary.unwrap_or(Style {
+                lift: 0,
+                ..self.primary
+            }),
+        }
+    }
+}
+
+impl From<Style> for Styles {
+    fn from(primary: Style) -> Self {
+        Self {
+            primary,
+            secondary: None,
         }
     }
 }
@@ -63,7 +101,7 @@ pub(crate) struct Layer {
     pub bitmap_layout: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Attachment {
     pub lane: Lane,
     pub file: std::path::PathBuf,
@@ -78,7 +116,9 @@ impl Attachment {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) enum Lane {
     #[default]
     Primary,
@@ -98,30 +138,8 @@ impl Lane {
 pub(crate) struct Subtitle {
     pub revision: u64,
     pub track: Option<usize>,
-    pub delay_ms: i32,
+    pub timing: Timing,
     pub caption: Option<std::sync::Arc<str>>,
     pub plain_video: bool,
     pub styled: Option<std::sync::Arc<Layer>>,
-}
-
-impl Subtitle {
-    const LIMIT_MS: i32 = 60_000;
-
-    /// Align the original cue, independent of any previous delay. Round toward
-    /// the past so that a paused frame never lands just before the cue.
-    pub(crate) fn sync_offset(at: std::time::Duration, start: std::time::Duration) -> Option<i32> {
-        let nanos = at.as_nanos() as i128 - start.as_nanos() as i128;
-        let ms = i32::try_from(nanos.div_euclid(1_000_000)).ok()?;
-        (-Self::LIMIT_MS..=Self::LIMIT_MS)
-            .contains(&ms)
-            .then_some(ms)
-    }
-
-    pub(crate) fn adjusted_delay(&self, delta: Option<i32>) -> i32 {
-        delta.map_or(0, |ms| {
-            self.delay_ms
-                .saturating_add(ms)
-                .clamp(-Self::LIMIT_MS, Self::LIMIT_MS)
-        })
-    }
 }

@@ -11,6 +11,7 @@ mod native;
 mod placebo;
 mod playback;
 mod preferences;
+mod startup;
 mod subtitles;
 mod view;
 
@@ -65,6 +66,8 @@ fn main() -> Result<(), Error> {
     let player = view::PlayerView::with_files(options.files).with_preferences();
     #[cfg(target_os = "linux")]
     let player = player.with_launcher(launcher, options.enqueue);
+    #[cfg(target_os = "macos")]
+    let player = player.with_launcher(Some(view::launch::Launcher::new()), false);
     let run = || {
         // Both windows dispatch shortcuts to the same transport and OSD deadlines.
         let clock = std::sync::Arc::new(plico::SystemClock::default());

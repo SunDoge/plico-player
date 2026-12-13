@@ -10,10 +10,51 @@ use plico_renderer::{
 use plico_tree::{
     BoxConstraints, DirtyFlags, EventCx, EventResult, LayoutCx, PaintCx, Size, Widget, WidgetSpec,
 };
+pub(super) use scroll::WheelAction;
 
+const FAST_FORWARD: Duration = Duration::from_millis(420);
 const DOUBLE: Duration = Duration::from_millis(280);
 pub(super) const SHOW_CONTROLS: Duration = Duration::from_secs(2);
 const SHOW_NOTICE: Duration = Duration::from_millis(850);
+
+#[derive(Clone, Copy, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) enum ClickAction {
+    #[default]
+    Off,
+    Toggle,
+    Fullscreen,
+    SeekSides,
+}
+
+impl ClickAction {
+    pub const OPTIONS: [(Self, &'static str); 4] = [
+        (Self::Toggle, "Play / pause"),
+        (Self::Fullscreen, "Toggle fullscreen"),
+        (Self::SeekSides, "Seek left / right"),
+        (Self::Off, "Off"),
+    ];
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct InputConfig {
+    single: ClickAction,
+    double: ClickAction,
+    vertical: WheelAction,
+    horizontal: WheelAction,
+    pub interval: u8,
+}
+
+impl From<&settings::Settings> for InputConfig {
+    fn from(settings: &settings::Settings) -> Self {
+        Self {
+            single: settings.single_click,
+            double: settings.double_click,
+            vertical: settings.vertical_wheel,
+            horizontal: settings.horizontal_wheel,
+            interval: settings.seek_seconds,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Input {
@@ -22,20 +63,55 @@ struct Input {
     idle: bool,
     keyboard: bool,
     press: Option<PointerEvent>,
-    click: Option<(PointerEvent, Duration)>,
-    fullscreen: bool,
-    toggle: bool,
+    can_accelerate: bool,
+    accelerate_at: Option<Duration>,
+    accelerated: bool,
+    click: Option<(PointerEvent, Duration, Activation)>,
+    activation: Activation,
     scroll: scroll::Scroll,
     timeline: Option<scroll::Timeline>,
-    zoom_wheel: f64,
+    pinch: Option<f64>,
+    last_pointer: Option<Point>,
     dimensions: Option<[u32; 2]>,
-    zoomed: bool,
+    zoom_percent: u16,
+    config: InputConfig,
     dragging: bool,
     crop_enabled: bool,
     crop_drag: Option<crop::Drag>,
     crop_result: Option<[[f64; 2]; 2]>,
     navigation: Option<Navigation>,
     reveal_until: Duration,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Activation {
+    #[default]
+    None,
+    Toggle,
+    Fullscreen,
+    Seek {
+        forward: bool,
+    },
+}
+
+impl ClickAction {
+    fn at(self, x: f64, cx: &EventCx<'_>) -> Activation {
+        match self {
+            Self::Off => Activation::None,
+            Self::Toggle => Activation::Toggle,
+            Self::Fullscreen => Activation::Fullscreen,
+            Self::SeekSides => {
+                let offset = x - cx.rect().center().x;
+                if offset.abs() < cx.rect().width() / 6. {
+                    Activation::Toggle
+                } else {
+                    Activation::Seek {
+                        forward: offset > 0.,
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Input {
@@ -51,6 +127,7 @@ impl Input {
     }
 
     fn pointer(&mut self, ev: PointerEvent, now: Duration, cx: &EventCx<'_>) -> EventResult {
+        self.last_pointer = Some(ev.position);
         self.idle = false;
         if self.crop_pointer(ev, cx) {
             self.reveal_until = now + SHOW_CONTROLS;
@@ -62,16 +139,20 @@ impl Input {
                 self.scroll.cancel();
                 self.keyboard = false;
                 self.reveal_until = now + SHOW_CONTROLS;
+                self.accelerated = false;
+                self.accelerate_at =
+                    (self.can_accelerate && self.click.is_none() && ev.modifiers.is_empty())
+                        .then_some(now + FAST_FORWARD);
                 self.press = Some(ev);
                 self.dragging = false;
                 // Freeze the first click while the second press is held.
-                if let Some((last, deadline)) = self.click
+                if let Some((last, deadline, single)) = self.click
                     && (last.properties.id != ev.properties.id
                         || last.properties.pointer_type != ev.properties.pointer_type
                         || now > deadline
                         || !near(last.position, ev.position))
                 {
-                    self.toggle = true;
+                    self.activation = single;
                     self.click = None;
                 }
             }
@@ -82,7 +163,8 @@ impl Input {
                     && (self.dragging || !near(down.position, ev.position))
                 {
                     self.click = None;
-                    if self.zoomed {
+                    self.accelerate_at = None;
+                    if self.zoom_percent > 100 {
                         let [w, h] = self.picture_size(cx.rect());
                         let delta = self.navigation.get_or_insert_default();
                         delta.drag[0] += (ev.position.x - down.position.x) / w;
@@ -91,6 +173,11 @@ impl Input {
                         self.press = Some(ev);
                     } else {
                         self.press = None;
+                        if self.accelerated {
+                            self.accelerated = false;
+                            self.reveal_until = now + SHOW_CONTROLS;
+                            return EventResult::REBUILD;
+                        }
                     }
                 }
                 let visible = self.reveal_until > now;
@@ -100,20 +187,33 @@ impl Input {
                 }
             }
             PointerPhase::Up if primary => {
+                self.accelerate_at = None;
+                let accelerated = std::mem::take(&mut self.accelerated);
                 if let Some(down) = self.press.take()
                     && !std::mem::take(&mut self.dragging)
+                    && !accelerated
                     && down.properties.id == ev.properties.id
                     && near(down.position, ev.position)
                 {
                     if self.click.take().is_some() {
-                        self.fullscreen = true;
+                        self.activation = self.config.double.at(ev.position.x, cx);
                     } else {
-                        self.click = Some((ev, now + DOUBLE));
+                        let single = self.config.single.at(ev.position.x, cx);
+                        if self.config.double == ClickAction::Off {
+                            self.activation = single;
+                        } else {
+                            self.click = Some((ev, now + DOUBLE, single));
+                        }
                     }
                 }
             }
             PointerPhase::Leave | PointerPhase::Cancel => {
+                if self.press.is_some() {
+                    self.click = None;
+                }
                 self.dragging = false;
+                self.accelerated = false;
+                self.accelerate_at = None;
                 self.press = None;
             }
             _ => return EventResult::IGNORED,
@@ -123,19 +223,34 @@ impl Input {
 
     fn response(&mut self, now: Duration) -> Response {
         let mut deadline = None;
-        if let Some((_, at)) = self.click
+        if let Some((_, at, single)) = self.click
             && self.press.is_none()
         {
             if now >= at {
                 self.click = None;
-                self.toggle = true;
+                self.activation = single;
+            } else {
+                deadline = Some(at);
+            }
+        }
+        if !self.can_accelerate || self.press.is_none() || self.dragging || self.crop_drag.is_some()
+        {
+            self.accelerate_at = None;
+            if self.accelerated && !self.dragging {
+                self.press = None;
+            }
+            self.accelerated = false;
+        }
+        if let Some(at) = self.accelerate_at {
+            if now >= at {
+                self.accelerated = true;
+                self.accelerate_at = None;
             } else {
                 deadline = Some(at);
             }
         }
         let mut response = Response {
-            toggle: std::mem::take(&mut self.toggle),
-            fullscreen: std::mem::take(&mut self.fullscreen),
+            accelerated: self.accelerated,
             navigation: self.navigation.take(),
             crop: self.crop_result.take(),
             deadline,
@@ -144,6 +259,24 @@ impl Input {
             ..Default::default()
         };
         self.scroll.sample(now, &mut response);
+        match std::mem::take(&mut self.activation) {
+            Activation::Toggle => response.toggle = true,
+            Activation::Fullscreen => response.fullscreen = true,
+            Activation::Seek { forward } => {
+                if let Some(timeline) = self.timeline {
+                    let step = Duration::from_secs(timeline.interval.into());
+                    response.seek = Some(if forward {
+                        timeline
+                            .position
+                            .saturating_add(step)
+                            .min(timeline.duration)
+                    } else {
+                        timeline.position.saturating_sub(step)
+                    });
+                }
+            }
+            Activation::None => {}
+        }
         response
     }
 }
@@ -157,7 +290,7 @@ impl Widget for Input {
         if self.idle {
             Some(plico::CursorStyle::Hidden)
         } else {
-            self.zoomed.then_some(plico::CursorStyle::Grab)
+            (self.zoom_percent > 100).then_some(plico::CursorStyle::Grab)
         }
     }
 
@@ -165,7 +298,7 @@ impl Widget for Input {
         if self.crop_drag.is_some() {
             return Some(plico::CursorStyle::Crosshair);
         }
-        self.zoomed.then_some(plico::CursorStyle::Grabbing)
+        (self.zoom_percent > 100).then_some(plico::CursorStyle::Grabbing)
     }
 
     plico_tree::impl_widget_any!();
@@ -220,26 +353,16 @@ impl Widget for Input {
             UiEvent::Wheel(ev) if ev.delta_y.is_finite() && ev.delta_x.is_finite() => {
                 self.idle = false;
                 self.reveal_until = cx.now() + SHOW_CONTROLS;
-                if ev.modifiers.primary_shortcut() && self.dimensions.is_some() {
-                    self.scroll.cancel();
-                    self.zoom_wheel -= ev.delta_y;
-                    let steps = (self.zoom_wheel / WHEEL_LINE_DELTA).trunc() as i32;
-                    self.zoom_wheel %= WHEEL_LINE_DELTA;
-                    if steps == 0 {
-                        return EventResult::HANDLED;
-                    }
-                    let [w, h] = self.picture_size(cx.rect());
-                    let center = cx.rect().center();
-                    let delta = self.navigation.get_or_insert_default();
-                    delta.anchor = [
-                        (ev.position.x - center.x) / w,
-                        (ev.position.y - center.y) / h,
-                    ];
-                    delta.steps = delta.steps.saturating_add(steps);
-                    return EventResult::REBUILD;
+                if ev.delta_x != 0. || ev.delta_y != 0. {
+                    self.click = None;
                 }
-                self.scroll.wheel(ev, cx.now(), self.timeline)
+                self.wheel(ev, cx)
             }
+            UiEvent::Gesture(plico_renderer::GestureEvent::Pinch {
+                position,
+                delta,
+                phase,
+            }) => self.pinch(*position, *delta, *phase, cx),
             _ => EventResult::IGNORED,
         }
     }
@@ -247,6 +370,7 @@ impl Widget for Input {
 
 #[derive(Default)]
 pub(super) struct Response {
+    accelerated: bool,
     pub(super) hold: bool,
     pub(super) toggle: bool,
     pub(super) fullscreen: bool,
@@ -259,14 +383,19 @@ pub(super) struct Response {
     pub(super) reveal_until: Duration,
 }
 
+pub(super) enum Stage {
+    Main { hold_enabled: bool },
+    Pip,
+}
+
 #[component]
 pub(super) fn region(
     ui: &mut Ui<'_>,
     immersive: bool,
     state: &Snapshot,
     interacting: bool,
-    interval: u8,
-    allow_crop: bool,
+    config: InputConfig,
+    stage: Stage,
     glass: bool,
 ) -> Response {
     let (id, mut input) = ui.widget(Region {
@@ -277,13 +406,19 @@ pub(super) fn region(
             .map(|duration| scroll::Timeline {
                 position: state.position,
                 duration,
-                interval,
+                interval: config.interval,
             }),
         immersive,
         pinned: interacting || !state.wants_playback || state.buffering,
-        crop_enabled: allow_crop && state.frame.is_some() && !interacting,
+        can_accelerate: matches!(stage, Stage::Main { hold_enabled: true })
+            && state.frame.is_some()
+            && state.wants_playback
+            && !interacting
+            && !ui.window_occluded(),
+        crop_enabled: matches!(stage, Stage::Main { .. }) && state.frame.is_some() && !interacting,
         dimensions: state.frame.as_ref().map(Picture::dimensions),
-        zoomed: state.geometry.zoom.percent() > 100,
+        zoom_percent: state.geometry.zoom.percent(),
+        config,
     });
     // Popups are portals outside the bar bounds. A pointer over them should
     // not time out just because it left the original trigger.
@@ -320,13 +455,15 @@ pub(super) fn region(
 }
 
 struct Region {
+    can_accelerate: bool,
     crop_enabled: bool,
     timeline: Option<scroll::Timeline>,
     now: Duration,
     immersive: bool,
     pinned: bool,
     dimensions: Option<[u32; 2]>,
-    zoomed: bool,
+    zoom_percent: u16,
+    config: InputConfig,
 }
 
 impl WidgetSpec for Region {
@@ -349,12 +486,21 @@ impl WidgetSpec for Region {
         if !self.crop_enabled && input.crop_drag.take().is_some() {
             input.press = None;
         }
+        input.can_accelerate = self.can_accelerate;
         input.crop_enabled = self.crop_enabled;
         input.timeline = self.timeline;
         input.immersive = self.immersive;
         input.pinned = self.pinned;
         input.dimensions = self.dimensions;
-        input.zoomed = self.zoomed;
+        input.zoom_percent = self.zoom_percent;
+        if input.config != self.config {
+            input.click = None;
+            input.scroll.cancel();
+            input.config = self.config;
+        }
+        if self.dimensions.is_none() {
+            input.pinch = None;
+        }
         let response = input.response(self.now);
         input.idle = self.immersive && !response.hold && self.now >= response.reveal_until;
         (DirtyFlags::empty(), response)
@@ -362,6 +508,51 @@ impl WidgetSpec for Region {
 }
 
 impl PlayerView {
+    pub(super) fn playback_feedback(&mut self, now: Duration, state: &Snapshot) {
+        use crate::playback::TrackCycle;
+        let track = match self.feedback.take() {
+            None => return,
+            Some(crate::playback::Feedback::Position(at)) => {
+                return self.notify(now, jump::timestamp(at));
+            }
+            Some(crate::playback::Feedback::SkippedFile) => {
+                return self.notify(now, "Skipped unreadable file".into());
+            }
+            Some(crate::playback::Feedback::AngleUnavailable) => {
+                return self.notify(now, "Saved angle unavailable · Using default video".into());
+            }
+            Some(crate::playback::Feedback::Track(track)) => track,
+        };
+        let (name, label, hidden) = match track {
+            TrackCycle::Audio => (
+                "Audio",
+                tracks::audio_options(state)
+                    .find(|(id, _)| *id == state.audio)
+                    .map(|(_, label)| label),
+                false,
+            ),
+            TrackCycle::Subtitle(lane) => {
+                let name = if lane == Lane::Primary {
+                    "Subtitles"
+                } else {
+                    "Secondary subtitles"
+                };
+                let selected = state.subtitle(lane).track;
+                (
+                    name,
+                    tracks::subtitle_options(state, lane)
+                        .find(|(id, _)| *id == selected)
+                        .map(|(_, label)| label),
+                    selected.is_some() && !self.visibility.shows(lane),
+                )
+            }
+        };
+        if let Some(label) = label {
+            let status = if hidden { " (hidden)" } else { "" };
+            self.notify(now, format!("{name}{status} · {label}"));
+        }
+    }
+
     pub(super) fn notify(&mut self, now: Duration, message: String) {
         self.notice = Some((now + SHOW_NOTICE, message));
     }
@@ -380,11 +571,17 @@ impl PlayerView {
                 floating,
                 state,
                 interacting,
-                self.settings.seek_seconds,
-                true,
+                (&self.settings).into(),
+                Stage::Main {
+                    hold_enabled: self.settings.hold_speed.is_some(),
+                },
                 self.settings.glass_controls,
             )
         });
+        self.pending_fast_forward = self
+            .settings
+            .hold_speed
+            .filter(|rate| input.accelerated && rate.factor() > self.settings.speed.factor());
         self.controls_visible = input.hold || now < input.reveal_until;
         if let Some(points) = input.crop {
             if let Some(geometry) = state.geometry.select_region(points) {
@@ -396,7 +593,7 @@ impl PlayerView {
         } else if input.toggle {
             self.pending = Some(Action::Toggle);
         } else if let Some(delta) = input.navigation {
-            if delta.steps != 0 {
+            if delta.steps != 0 || delta.target.is_some() {
                 let percent = state.geometry.zoom.navigate(delta).percent();
                 self.notify(now, format!("Zoom {percent}%"));
             }
@@ -408,7 +605,16 @@ impl PlayerView {
             self.notify(now, format!("Volume {level}%"));
             self.pending = Some(Action::Volume(level));
         }
-        if input.preview.is_some() {
+        if let Some(rate) = self.pending_fast_forward
+            && input.preview.is_none()
+        {
+            notice(
+                ui,
+                floating,
+                &format!("Fast forward · {}", rate.label()),
+                self.settings.glass_controls,
+            );
+        } else if input.preview.is_some() {
             self.notice = None;
         } else if let Some((until, message)) = &self.notice
             && now < *until
@@ -422,11 +628,15 @@ impl PlayerView {
 #[component]
 fn notice(ui: &mut Ui<'_>, floating: bool, message: &str, glass: bool) {
     column()
+        .max_width(plico_tree::Length::Percent(90.))
         .absolute(16., if floating { 72. } else { 16. })
         .padding(10.)
         .show(ui, |ui| {
             controls::control_surface(ui, 14., glass);
-            text(message).color(Color::Literal(0xffffff)).show(ui);
+            text(message)
+                .ellipsis(true)
+                .color(Color::Literal(0xffffff))
+                .show(ui);
         });
 }
 

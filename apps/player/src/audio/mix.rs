@@ -11,9 +11,34 @@ pub(crate) enum Channels {
 }
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ReplayGain {
+    #[default]
+    Off,
+    Track,
+    Album,
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Mix {
+    #[serde(default)]
+    pub replay: ReplayGain,
+    #[serde(default)]
+    pub limiter: bool,
     pub channels: Channels,
     pub balance: i8,
+}
+
+impl ReplayGain {
+    pub fn adjustment(self, levels: crate::ffmpeg::ReplayLevels) -> Option<(Self, f32)> {
+        match self {
+            Self::Off => None,
+            Self::Track => levels.track.map(|gain| (Self::Track, gain)),
+            Self::Album => levels
+                .album
+                .map(|gain| (Self::Album, gain))
+                .or_else(|| Self::Track.adjustment(levels)),
+        }
+    }
 }
 
 impl Mix {
@@ -38,6 +63,8 @@ impl Mix {
 }
 
 pub(super) struct Mixer {
+    pub(super) levels: crate::ffmpeg::ReplayLevels,
+    settings: Mix,
     current: [f32; 4],
     target: [f32; 4],
     step: [f32; 4],
@@ -48,6 +75,8 @@ impl Default for Mixer {
     fn default() -> Self {
         let current = Mix::default().matrix();
         Self {
+            levels: Default::default(),
+            settings: Mix::default(),
             current,
             target: current,
             step: [0.; 4],
@@ -57,8 +86,22 @@ impl Default for Mixer {
 }
 
 impl Mixer {
+    pub fn limiting(&self) -> bool {
+        self.settings.limiter
+    }
+
+    pub fn source(&mut self, levels: crate::ffmpeg::ReplayLevels) {
+        self.levels = levels;
+        self.set(self.settings, 0);
+    }
+
     pub fn set(&mut self, mix: Mix, frames: u32) {
-        self.target = mix.matrix();
+        self.settings = mix;
+        let gain = mix
+            .replay
+            .adjustment(self.levels)
+            .map_or(1., |(_, gain)| gain);
+        self.target = mix.matrix().map(|v| v * gain);
         self.remaining = frames;
         if frames == 0 {
             self.current = self.target;

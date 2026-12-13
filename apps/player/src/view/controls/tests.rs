@@ -151,3 +151,41 @@ fn countdown_uses_scrub_position_and_ignores_unknown_duration() {
     assert!(!clock(5401., duration, "Show total duration, ≈0:00").disabled);
     assert!(clock(0., None, "Show total duration, –:––").disabled);
 }
+
+#[test]
+fn volume_limit_survives_mute_and_old_preferences_do_not_enable_boost() {
+    let old: Volume = serde_json::from_str(r#"{"muted":false,"level":170}"#).unwrap();
+    let mut volume = old.validated();
+    assert_eq!(volume.level(), 100);
+    assert_eq!(volume.step(true), 100);
+    volume.set_limit(200);
+    assert_eq!(volume.level(), 100);
+    volume.set(volume.adjusted(130));
+    assert_eq!(volume.gain(), 2.);
+    volume.toggle();
+    assert_eq!(volume.gain(), 0.);
+    volume.set(volume.step(false));
+    assert_eq!(volume.gain(), 0.);
+    assert_eq!(volume.step(true), 5);
+    volume.set_limit(150);
+    assert_eq!(volume.gain(), 0.);
+    let mut restored: Volume =
+        serde_json::from_str(&serde_json::to_string(&volume).unwrap()).unwrap();
+    restored = restored.validated();
+    restored.toggle();
+    assert_eq!(restored.gain(), 1.5);
+    restored.set_limit(255);
+    assert_eq!(restored.level(), 100);
+    assert_eq!(restored.limit(), 100);
+}
+
+#[test]
+fn boosted_slider_uses_the_same_limit_as_keyboard_and_wheel() {
+    let mut h = Harness::new();
+    h.player.settings.volume.set_limit(200);
+    let mut app = TreeTester::with_viewport(h, plico_tree::Size::new(960., 330.));
+    app.frame();
+    let [_, top, right, bottom] = app.find("Volume").unwrap().bounds;
+    app.click_point(right - 1., (top + bottom) / 2.);
+    assert!(matches!(app.view().action, Some(Action::Volume(200))));
+}

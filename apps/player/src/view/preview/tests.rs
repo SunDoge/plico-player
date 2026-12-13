@@ -4,6 +4,7 @@ use plico_tree::TreeTester;
 
 #[derive(Default)]
 struct Harness {
+    tracks: std::sync::Arc<crate::ffmpeg::Tracks>,
     player: PlayerView,
     seeks: Vec<Duration>,
     length: Option<Duration>,
@@ -16,6 +17,7 @@ impl TreeView for Harness {
             self.player.timeline(
                 ui,
                 &Snapshot {
+                    tracks: self.tracks.clone(),
                     duration: self.length.or(Some(Duration::from_secs(60))),
                     seekable: true,
                     state: State::Paused,
@@ -207,4 +209,128 @@ fn fine_drag_tracks_deltas_and_cancel_does_not_commit() {
     assert!(app.has_text("Fine · 59:59.940"));
     pointer(&mut app, Up, 394., false);
     assert_eq!(app.view().seeks, [Duration::from_millis(3599940)]);
+}
+
+#[test]
+#[ignore = "tools/test-video.sh supplies sparse Matroska timestamps"]
+fn variable_frame_seek_thumbnails_follow_held_picture() {
+    let movie = PathBuf::from(std::env::var_os("PLICO_TEST_VFR").unwrap());
+    let worker = worker::Worker::start(&movie, None).unwrap();
+    for (at, light) in [
+        (100, true),
+        (230, true),
+        (450, true),
+        (699, true),
+        (700, false),
+        (350, true),
+        (0, false),
+    ] {
+        let request = Request {
+            index: -1,
+            at: Duration::from_millis(at),
+            geometry: Default::default(),
+        };
+        worker.request(Some(request));
+        let start = std::time::Instant::now();
+        loop {
+            if let Some((key, image)) = worker.take() {
+                assert!(key == request);
+                assert_eq!(
+                    image.pixels()[(320 * 90 + 160) * 4] > 128,
+                    light,
+                    "at {at} ms"
+                );
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    worker.stop().join().unwrap();
+}
+
+#[test]
+#[ignore = "tools/test-network.sh supplies a seekable two-color movie"]
+fn network_playback_thumbnail_hover_cancels_and_reuses_pixels() {
+    use std::{ffi::CString, net::TcpListener, thread, time::Instant};
+    let movie = PathBuf::from(std::env::var_os("PLICO_TEST_WEB_PREVIEW").unwrap());
+    let name = CString::new(movie.as_os_str().as_encoded_bytes()).unwrap();
+    let tracks = crate::ffmpeg::Input::open(&name).unwrap().tracks();
+    assert!(tracks.network_previews && tracks.has_video);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "http://{}/movie.mp4?ticket=test",
+        listener.local_addr().unwrap()
+    );
+    let mut app = TreeTester::new(Harness {
+        tracks: tracks.into(),
+        length: Some(Duration::from_secs(12)),
+        ..Default::default()
+    });
+    app.view_mut().player.path = Some(url.into());
+    let hover = |app: &mut TreeTester<Harness>, phase, x| {
+        app.source.dispatch(
+            &mut app.text,
+            UiEvent::Pointer(PointerEvent {
+                phase,
+                position: Point { x, y: 198. },
+                button: None,
+                buttons: 0,
+                modifiers: Modifiers::empty(),
+                properties: PointerProperties::default(),
+            }),
+        );
+        app.frame();
+    };
+    let ms = Duration::from_millis;
+    hover(&mut app, PointerPhase::Move, 200.);
+    app.advance(ms(500));
+    assert!(app.view().player.thumbnails.worker.is_none());
+    app.view_mut().player.settings.network_previews = true;
+    hover(&mut app, PointerPhase::Move, 210.);
+    app.advance(ms(270));
+    hover(&mut app, PointerPhase::Move, 600.);
+    app.advance(ms(270));
+    assert!(app.view().player.thumbnails.worker.is_none());
+    app.advance(ms(40));
+    let start = Instant::now();
+    let stalled = loop {
+        if let Ok((socket, _)) = listener.accept() {
+            break socket;
+        }
+        assert!(start.elapsed() < ms(2000), "no HTTP thumbnail request");
+        thread::sleep(ms(5));
+    };
+    hover(&mut app, PointerPhase::Leave, 600.);
+    // Leave the first socket unresponsive. A fresh hover must complete
+    // without waiting for the first connection's ten-second timeout.
+    let data = std::fs::read(movie).unwrap();
+    for (x, channel) in [(210., 0), (600., 2)] {
+        hover(&mut app, PointerPhase::Move, x);
+        app.advance(ms(310));
+        let start = Instant::now();
+        while !app.view_mut().player.thumbnails.poll() {
+            if let Ok((socket, _)) = listener.accept() {
+                crate::view::stream::tests::serve_range(socket, &data);
+            }
+            assert!(start.elapsed() < ms(4000), "missing thumbnail at {x}");
+            thread::sleep(ms(5));
+        }
+        app.source.update(|_| {});
+        app.frame();
+        let bitmap = &app.view().player.thumbnails.cache[0].1;
+        assert_eq!(bitmap.dimensions(), [320, 180]);
+        assert!(bitmap.pixels()[channel] > 200);
+        assert!(app.find("Seek preview").is_some());
+    }
+    drop(stalled);
+    hover(&mut app, PointerPhase::Move, 210.);
+    assert!(app.find("Seek preview").is_some());
+    assert!(app.view().seeks.is_empty());
+    app.view_mut()
+        .player
+        .apply(Action::Settings(settings::Settings::default()));
+    assert!(app.view().player.thumbnails.worker.is_none());
+    assert!(app.view().player.thumbnails.cache.is_empty());
 }

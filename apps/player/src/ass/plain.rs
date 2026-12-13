@@ -7,6 +7,8 @@ pub(crate) struct Plain {
     size: [u32; 2],
     backdrop: Backdrop,
     ink: crate::subtitles::Ink,
+    family: crate::subtitles::Family,
+    bold: bool,
 }
 
 impl Plain {
@@ -41,12 +43,22 @@ impl Plain {
                 size,
                 backdrop: style.backdrop,
                 ink: style.ink,
+                family: style.family,
+                bold: style.bold,
             });
         }
         let this = slot.as_mut().unwrap();
-        if rebuild || !same_text || this.ink != style.ink {
+        if rebuild
+            || !same_text
+            || this.ink != style.ink
+            || this.family != style.family
+            || this.bold != style.bold
+        {
             let [_, r, g, b] = style.ink.rgb().to_be_bytes();
-            let mut event = format!(r"0,0,Default,,0,0,0,,{{\1c&H{b:02X}{g:02X}{r:02X}&}}");
+            let font = style.family.name().unwrap_or("sans-serif");
+            let bold = u8::from(style.bold);
+            let mut event =
+                format!(r"0,0,Default,,0,0,0,,{{\1c&H{b:02X}{g:02X}{r:02X}&\b{bold}\fn{font}}}");
             // Keep plain text literal even when it contains ASS override sequences.
             for ch in text.chars() {
                 match ch {
@@ -63,6 +75,8 @@ impl Plain {
             this.renderer
                 .push(&cue, Duration::ZERO, Duration::from_secs(1));
             this.ink = style.ink;
+            this.family = style.family;
+            this.bold = style.bold;
         } else if this.renderer.configuration == Some((size, style))
             && let Some(layer) = &this.renderer.layer
         {

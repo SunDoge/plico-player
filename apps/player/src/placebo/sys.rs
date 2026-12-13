@@ -679,3 +679,6 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn pl_unmap_avframe(gpu: pl_gpu, frame: *mut pl_frame);
 }
+unsafe extern "C" {
+    pub fn pl_field_from_avframe(frame: *const AVFrame) -> pl_field;
+}

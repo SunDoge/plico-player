@@ -8,16 +8,22 @@ use super::{PLAYER_AGAIN, check, sys::*};
 
 mod demux;
 #[cfg(test)]
-mod test_http;
+pub(crate) mod test_http;
 pub(crate) use demux::SharedInput;
 mod source;
-pub(crate) use source::{Source, StreamIo};
+pub(crate) use source::{Source, StreamIo, download_subtitle};
 mod captions;
 mod sidecars;
+mod temporal;
 pub(crate) use sidecars::suffix as subtitle_suffix;
+pub(crate) use temporal::RenderFrames;
+mod replay;
 mod tracks;
 use crate::native::VideoFrame;
-pub(crate) use captions::{Captions, Cue};
+pub(crate) use captions::{AssScript, Captions, Cue, Indexed};
+pub(crate) use replay::ReplayLevels;
+#[cfg(test)]
+pub(crate) use tracks::Chapter;
 pub(crate) use tracks::{Track, Tracks};
 
 unsafe extern "C" {
@@ -42,6 +48,7 @@ pub(crate) struct Decoder {
     frame: *mut AVFrame,
     spare: *mut AVFrame,
     ahead: Option<VideoFrame>,
+    history: temporal::History,
     index: i32,
     base: AVRational,
     origin: i64,
@@ -54,6 +61,7 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         // SAFETY: Each free function accepts a null handle and clears its slot.
         unsafe {
+            self.history.clear();
             av_frame_free(&mut self.frame);
             av_frame_free(&mut self.spare);
             av_packet_free(&mut self.packet);
@@ -80,9 +88,9 @@ impl Input {
         Decoder::from_source(source).map(Self)
     }
 
-    pub(crate) fn video_track(self) -> Result<Decoder, String> {
+    pub(crate) fn video_track(self, index: i32) -> Result<Decoder, String> {
         self.0
-            .decode(AVMEDIA_TYPE_VIDEO, -1, |_| Ok(()))?
+            .decode(AVMEDIA_TYPE_VIDEO, index, |_| Ok(()))?
             .ok_or_else(|| "No video track".into())
     }
 
@@ -106,10 +114,46 @@ impl Decoder {
         self.follower
     }
 
-    pub(crate) fn video(path: &CStr, index: i32) -> Result<Self, String> {
-        Self::input(path)?
+    pub(crate) fn network_preview(source: Source<'_>, index: i32) -> Result<Self, String> {
+        let input = Self::auxiliary_input(source)?;
+        if !input.seekable() {
+            return Err("Thumbnail source does not support byte ranges".into());
+        }
+        input
             .decode(AVMEDIA_TYPE_VIDEO, index, |_| Ok(()))?
             .ok_or_else(|| "No video track".into())
+    }
+
+    pub(crate) fn video(path: &CStr, index: i32) -> Result<Self, String> {
+        Input(Self::input(path)?).video_track(index)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn videotoolbox(path: &CStr, index: i32) -> Result<Self, String> {
+        // Keep dav1d for AV1. FFmpeg's native AV1 decoder has no software
+        // fallback when the machine cannot negotiate hardware decoding.
+        Self::input(path)?
+            .decode(AVMEDIA_TYPE_VIDEO, index, |codec| unsafe {
+                // SAFETY: decode owns the freshly allocated codec. The default
+                // get_format chooses a matching device if available and retries
+                // with software formats if hardware setup fails.
+                if matches!((*codec).codec_id, AV_CODEC_ID_H264 | AV_CODEC_ID_HEVC) {
+                    let device = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VIDEOTOOLBOX);
+                    if device.is_null() {
+                        return Err("VideoToolbox unavailable".into());
+                    }
+                    (*codec).hw_device_ctx = device;
+                    check(av_hwdevice_ctx_init(device))?;
+                    (*codec).thread_count = 1;
+                }
+                Ok(())
+            })?
+            .ok_or_else(|| "No video track".into())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn is_videotoolbox(&self) -> bool {
+        self.frame().format == AV_PIX_FMT_VIDEOTOOLBOX
     }
 
     #[cfg(test)]
@@ -138,6 +182,7 @@ impl Decoder {
             frame: null_mut(),
             spare: null_mut(),
             ahead: None,
+            history: Default::default(),
             index: -1,
             base: MICROS,
             origin: 0,
@@ -255,7 +300,12 @@ impl Decoder {
             }
             avcodec_flush_buffers(self.codec);
         }
+        self.history.clear();
         self.ahead = None;
+        if !self.spare.is_null() {
+            // SAFETY: the spare is no longer queued after a seek.
+            unsafe { av_frame_unref(self.spare) };
+        }
         self.draining = false;
         self.next_pts = us;
         Ok(())
@@ -316,6 +366,19 @@ impl Decoder {
         unsafe { &*self.frame }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sdr_dimensions(&self) -> Option<[u32; 2]> {
+        let frame = self.frame();
+        if matches!(
+            frame.color_trc,
+            AVCOL_TRC_SMPTE2084 | AVCOL_TRC_ARIB_STD_B67
+        ) || frame.color_primaries == AVCOL_PRI_BT2020
+        {
+            return None;
+        }
+        Some([frame.width.try_into().ok()?, frame.height.try_into().ok()?])
+    }
+
     pub(crate) fn raw_frame(&self) -> *const c_void {
         self.frame.cast()
     }
@@ -326,13 +389,7 @@ impl Decoder {
         if before.is_zero() {
             return Ok(None);
         }
-        // SAFETY: Both frame slots belong to this decoder and are freed by Drop.
-        if self.spare.is_null() {
-            self.spare = unsafe { av_frame_alloc() };
-            if self.spare.is_null() {
-                return Err("Cannot allocate frame step buffer".into());
-            }
-        }
+        self.allocate_spare()?;
         let tick = Duration::from_secs_f64(
             (self.base.num as f64 / self.base.den as f64).clamp(0.000001, 1.),
         );
@@ -355,10 +412,16 @@ impl Decoder {
     }
 
     pub(crate) fn next(&mut self) -> Result<Option<VideoFrame>, String> {
+        self.history.advance(&mut self.frame);
         if let Some(ahead) = self.ahead.take() {
+            self.pts = ahead.pts;
             std::mem::swap(&mut self.frame, &mut self.spare);
             return Ok(Some(ahead));
         }
+        self.decode_next()
+    }
+
+    fn decode_next(&mut self) -> Result<Option<VideoFrame>, String> {
         if !self.receive()? {
             return Ok(None);
         }
@@ -376,6 +439,8 @@ impl Decoder {
             1.
         };
         Ok(Some(VideoFrame {
+            interlaced: crate::placebo::interlaced(self),
+            phase: Default::default(),
             pts: self.pts,
             end: self.next_pts,
             orientation,

@@ -16,6 +16,7 @@ pub(crate) struct Renderer {
     library: *mut ASS_Library,
     renderer: *mut ASS_Renderer,
     track: *mut ASS_Track,
+    limited: bool,
     configuration: Option<([u32; 2], Style)>,
     layer: Option<Arc<Layer>>,
 }
@@ -38,13 +39,17 @@ impl Drop for Renderer {
 }
 
 impl Renderer {
-    pub fn new<'a>(header: &[u8], fonts: impl Iterator<Item = &'a [u8]>) -> Result<Self, String> {
+    pub fn new<'a>(
+        header: &[u8],
+        fonts: impl Iterator<Item = std::borrow::Cow<'a, [u8]>>,
+    ) -> Result<Self, String> {
         // SAFETY: libass copies the header and font data during these calls.
         unsafe {
             let mut this = Self {
                 library: ass_library_init(),
                 renderer: ptr::null_mut(),
                 track: ptr::null_mut(),
+                limited: false,
                 configuration: None,
                 layer: None,
             };
@@ -105,7 +110,25 @@ impl Renderer {
         size: [u32; 2],
         style: Style,
     ) -> Result<Arc<Layer>, String> {
-        let scale = 1920. / f64::from(size[0].max(size[1]).max(1));
+        if self.configuration != Some((size, style)) {
+            self.limited = false;
+        }
+        self.render_frame(at, size, style)
+    }
+
+    fn render_frame(
+        &mut self,
+        at: Duration,
+        size: [u32; 2],
+        style: Style,
+    ) -> Result<Arc<Layer>, String> {
+        let edge = size[0].max(size[1]).max(1);
+        let target = if self.limited {
+            1920
+        } else {
+            edge.clamp(1920, 3840)
+        };
+        let scale = f64::from(target) / f64::from(edge);
         let canvas = size.map(|v| (f64::from(v) * scale).round().max(1.) as u32);
         let mut changed = 0;
         // SAFETY: All pointers remain valid until the next libass call. Never
@@ -140,12 +163,19 @@ impl Renderer {
                     continue;
                 }
                 let (w, h) = (mask.w as usize, mask.h as usize);
-                if mask.stride < mask.w
-                    || w > 1920
-                    || h > 1920
-                    || w * h > remaining
-                    || runs.len() >= 2048
-                {
+                if mask.stride < mask.w || w > target as usize || h > target as usize {
+                    return Err("Invalid subtitle image dimensions".into());
+                }
+                if w * h > remaining || runs.len() >= 2048 {
+                    // Dense drawings can fit at HD but exceed the per-layer
+                    // budget at UHD. Retry once and keep that resolution until
+                    // the video geometry or style changes to avoid oscillation.
+                    if target > 1920 {
+                        drop(runs);
+                        self.limited = true;
+                        self.configuration = None;
+                        return self.render_frame(at, size, style);
+                    }
                     return Err("Subtitle image exceeds rendering budget".into());
                 }
                 remaining -= w * h;

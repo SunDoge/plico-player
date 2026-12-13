@@ -1,4 +1,4 @@
-//! CPU compositing only runs on the PNG writer thread. The snapshot retains
+//! CPU compositing only runs on the frame export thread. The snapshot retains
 //! visible runs, never a decoder, GPU texture, or playback session.
 use super::*;
 use crate::subtitles::Style;

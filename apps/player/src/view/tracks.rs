@@ -1,7 +1,9 @@
 use super::*;
+mod queue;
 use crate::subtitles::{Backdrop, Ink};
+pub(super) use queue::QueueLanguages;
 
-pub(super) use crate::subtitles::Style;
+pub(super) use crate::subtitles::{Style, Styles};
 
 pub(super) const SIZES: [(u16, &str); 5] = [
     (75, "Size · 75%"),
@@ -12,43 +14,8 @@ pub(super) const SIZES: [(u16, &str); 5] = [
 ];
 pub(super) const POSITIONS: [(u16, &str); 3] = [(0, "Bottom"), (10, "Raised"), (25, "Lower third")];
 
-#[component]
-pub(super) fn style_controls(
-    ui: &mut Ui<'_>,
-    style: &mut Style,
-    field: f32,
-    primary: bool,
-) -> bool {
-    let size = choice(ui, "Subtitle size", &mut style.scale, &SIZES, field);
-    let position = primary && choice(ui, "Subtitle position", &mut style.lift, &POSITIONS, field);
-    text("Plain text subtitles").weight(600).show(ui);
-    let color = choice(
-        ui,
-        "Subtitle color",
-        &mut style.ink,
-        &[
-            (Ink::White, "White"),
-            (Ink::Yellow, "Yellow"),
-            (Ink::Cyan, "Cyan"),
-            (Ink::Mint, "Mint"),
-        ],
-        field,
-    );
-    let backdrop = choice(
-        ui,
-        "Subtitle background",
-        &mut style.backdrop,
-        &[
-            (Backdrop::Box, "Black box"),
-            (Backdrop::Dim, "Translucent box"),
-            (Backdrop::Outline, "Outline"),
-            (Backdrop::Heavy, "Thick outline"),
-            (Backdrop::None, "No background"),
-        ],
-        field,
-    );
-    size || position || color || backdrop
-}
+mod appearance;
+pub(super) use appearance::style_controls;
 
 #[component]
 fn delay_controls(
@@ -114,8 +81,9 @@ pub(super) fn panel(
     ui: &mut Ui<'_>,
     state: &Snapshot,
     width: f32,
-    mut style: Style,
+    mut style: Styles,
     outputs: &outputs::Outputs,
+    queue: &playlist::Playlist,
 ) -> Option<Action> {
     let mut action = None;
     let tracks = &state.tracks;
@@ -127,6 +95,14 @@ pub(super) fn panel(
         .height_full()
         .show(ui, |ui| {
             column().width(field).gap(8.).show(ui, |ui| {
+                if queue.current_web().is_some()
+                    && button("Stream quality & refresh…")
+                        .width(field)
+                        .show(ui)
+                        .clicked()
+                {
+                    action = Some(Action::RefreshPage);
+                }
                 if state.seekable
                     && tracks.videos.len() > 1
                     && let Some(mut video) = tracks.video_index
@@ -198,10 +174,26 @@ pub(super) fn panel(
                             }
                         });
                 }
+                if state.dual_subtitles()
+                    && button("Swap subtitles")
+                        .tooltip("Exchange the primary and secondary tracks with their delays")
+                        .width(field)
+                        .show(ui)
+                        .clicked()
+                {
+                    action = Some(Action::SwapSubtitles);
+                }
+                if let Some(change) = queue::controls(ui, state, queue) {
+                    action = Some(change);
+                }
                 if state.has_subtitles()
                     && style_controls(ui, &mut style, field, state.primary.track.is_some())
                 {
                     action = Some(Action::CaptionStyle(style));
+                }
+                if tracks.has_video && button("Bilibili danmaku…").width(field).show(ui).clicked()
+                {
+                    action = Some(Action::Panel(Panel::Danmaku));
                 }
                 if !tracks.chapters.is_empty()
                     && let Some(change) = chapters(ui, state, field)
@@ -246,16 +238,57 @@ fn subtitle_controls(ui: &mut Ui<'_>, state: &Snapshot, lane: Lane, field: f32) 
         field,
     )
     .then_some(Action::Subtitle(lane, track));
-    if button(load).ghost().show(ui).clicked() {
-        action = Some(Action::Choose(Picker::Subtitle(lane)));
-    }
+    row()
+        .width(field)
+        .align(Align::Center)
+        .gap(4.)
+        .show(ui, |ui| {
+            if button(load).ghost().padding_x(6.).show(ui).clicked() {
+                action = Some(Action::Choose(Picker::Subtitle(lane)));
+            }
+            let url = match lane {
+                Lane::Primary => "Load subtitles from URL",
+                Lane::Secondary => "Load secondary subtitles from URL",
+            };
+            if controls::icon_button(url, &crate::icons::LINK_2)
+                .show(ui)
+                .clicked()
+            {
+                action = Some(Action::SubtitleUrl(lane));
+            }
+            if let Some(revision) = state.external_subtitle_revision(lane) {
+                let label = match lane {
+                    Lane::Primary => "Reload subtitles",
+                    Lane::Secondary => "Reload secondary subtitles",
+                };
+                if controls::icon_button(label, &crate::icons::REFRESH_CW)
+                    .show(ui)
+                    .clicked()
+                {
+                    action = Some(Action::ReloadSubtitle(lane, revision));
+                }
+            }
+        });
     if let Some(index) = selected.track {
+        if let Some(file) = state
+            .tracks
+            .subtitles
+            .get(index)
+            .and_then(|t| t.download.as_ref())
+        {
+            let label = match lane {
+                Lane::Primary => "Save original subtitles…",
+                Lane::Secondary => "Save original secondary subtitles…",
+            };
+            if button(label).ghost().padding_x(6.).show(ui).clicked() {
+                action = Some(Action::SaveOriginal(file.clone()));
+            }
+        }
         if let Some(track) = state.tracks.subtitles.get(index)
             && let Some(path) = &track.external
-            && !path
-                .to_bytes()
-                .last_chunk::<4>()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case(b".sup"))
+            && !path.to_bytes().last_chunk::<4>().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case(b".sup") || ext.eq_ignore_ascii_case(b".idx")
+            })
         {
             use encoding_rs::*;
             let options = [
@@ -289,9 +322,11 @@ fn subtitle_controls(ui: &mut Ui<'_>, state: &Snapshot, lane: Lane, field: f32) 
         {
             action = Some(Action::Browse(lane));
         }
-        if let Some(change) = delay_controls(ui, delay, selected.delay_ms, 100, labels, |delta| {
-            Action::Delay(lane, delta)
-        }) {
+        if let Some(change) =
+            delay_controls(ui, delay, selected.timing.delay_ms, 100, labels, |delta| {
+                Action::Delay(lane, delta)
+            })
+        {
             action = Some(change);
         }
     }
@@ -311,7 +346,7 @@ pub(super) fn caption(ui: &mut Ui<'_>, caption: &str, floating: bool, style: Sty
     let layer = column().key(("text", lane as usize)).width_full();
     match lane {
         Lane::Primary => layer.absolute_bottom_right(0., offset),
-        Lane::Secondary => layer.absolute(0., if floating { 68. } else { 12. }),
+        Lane::Secondary => layer.absolute(0., (if floating { 68. } else { 12. }) + lift),
     }
     .align(Align::Center)
     .padding_x(12.)
@@ -322,9 +357,12 @@ pub(super) fn caption(ui: &mut Ui<'_>, caption: &str, floating: bool, style: Sty
             .padding_x(10.)
             .padding_y(4.)
             .show(ui, |ui| {
-                text(caption)
-                    .font_size(size)
-                    .weight(600)
+                let mut line = text(caption);
+                if let Some(family) = style.family.name() {
+                    line = line.font_family(family);
+                }
+                line.font_size(size)
+                    .weight(if style.bold { 600 } else { 400 })
                     .color(Color::Literal(style.ink.rgb()))
                     .wrap(true)
                     .text_align(Align::Center)
@@ -338,24 +376,35 @@ fn chapters(ui: &mut Ui<'_>, state: &Snapshot, width: f32) -> Option<Action> {
     text("Chapters").weight(600).show(ui);
     let tracks = &state.tracks;
     let mut selected = tracks.chapter_at(state.position);
-    let labels: Vec<_> = tracks
-        .chapters
-        .iter()
-        .map(|c| format!("{}   {}", clock_text(c.start), c.title))
-        .collect();
-    let options: Vec<_> = labels
-        .iter()
-        .enumerate()
-        .map(|(i, label)| SelectOption::new(i, Some(i), label))
-        .collect();
-    let mut target = None;
-    if select("Chapter", &mut selected, &options)
-        .placeholder("Choose chapter")
-        .disabled(!state.seekable)
+    if button("Search chapters…")
         .width(width)
+        .disabled(!state.seekable)
         .show(ui)
+        .clicked()
     {
-        target = selected;
+        return Some(Action::Panel(Panel::Chapters));
+    }
+    let mut target = None;
+    if tracks.chapters.len() <= chapters::COMPACT_LIMIT {
+        let labels: Vec<_> = tracks
+            .chapters
+            .iter()
+            .map(|c| format!("{}   {}", clock_text(c.start), c.title))
+            .collect();
+        let options: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| SelectOption::new(i, Some(i), label))
+            .collect();
+
+        if select("Chapter", &mut selected, &options)
+            .placeholder("Choose chapter")
+            .disabled(!state.seekable)
+            .width(width)
+            .show(ui)
+        {
+            target = selected;
+        }
     }
     row().width(width).gap(6.).show(ui, |ui| {
         for (forward, title) in [(false, "Previous"), (true, "Next")] {
@@ -387,8 +436,9 @@ fn dual_tracks_have_separate_rows_and_file_pickers() {
                 ui,
                 &self.0,
                 272.,
-                Style::default(),
+                Styles::default(),
                 &outputs::Outputs::default(),
+                &playlist::Playlist::default(),
             ) {
                 self.1 = Some(action);
             }
@@ -404,7 +454,7 @@ fn dual_tracks_have_separate_rows_and_file_pickers() {
             .unwrap(),
     );
     let mut app = plico_tree::TreeTester::with_viewport(
-        Harness(state, None),
+        Harness(state.clone(), None),
         plico_tree::Size::new(272., 960.),
     );
     let mut bottom = 0.;
@@ -426,9 +476,42 @@ fn dual_tracks_have_separate_rows_and_file_pickers() {
         assert!(top >= bottom, "overlap at {label}");
         bottom = end;
     }
+    app.click("Swap subtitles");
+    assert!(matches!(app.view().1, Some(Action::SwapSubtitles)));
+    app.click("Reload secondary subtitles");
+    assert!(matches!(
+        app.view().1,
+        Some(Action::ReloadSubtitle(Lane::Secondary, 0))
+    ));
+    app.click("Load secondary subtitles from URL");
+    assert!(matches!(
+        app.view().1,
+        Some(Action::SubtitleUrl(Lane::Secondary))
+    ));
     app.click("Load secondary subtitles…");
     assert!(matches!(
         app.view().1,
         Some(Action::Choose(Picker::Subtitle(Lane::Secondary)))
     ));
+    assert!(app.find("Save original subtitles…").is_none());
+    let file = tempfile::Builder::new()
+        .suffix(".ass")
+        .tempfile()
+        .unwrap()
+        .into_temp_path();
+    let original = file.to_path_buf();
+    state.secondary.track = Some(
+        std::sync::Arc::make_mut(&mut state.tracks)
+            .attach_download(file)
+            .unwrap(),
+    );
+    let mut app = plico_tree::TreeTester::with_viewport(
+        Harness(state, None),
+        plico_tree::Size::new(272., 1100.),
+    );
+    assert!(app.find("Reload secondary subtitles").is_none());
+    app.click("Save original secondary subtitles…");
+    assert!(
+        matches!(&app.view().1, Some(Action::SaveOriginal(file)) if file.as_os_str() == original.as_os_str())
+    );
 }

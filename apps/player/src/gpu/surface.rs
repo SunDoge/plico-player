@@ -44,7 +44,7 @@ unsafe extern "C" {
     fn video_vulkan_target(video: *mut c_void, image: vk::Image, width: u32, height: u32) -> c_int;
     fn video_vulkan_render(
         video: *mut c_void,
-        frame: *const c_void,
+        frame: *const crate::ffmpeg::RenderFrames,
         revision: u64,
         transform: *const crate::native::Transform,
         adjust: *const crate::placebo::Adjustment,
@@ -63,6 +63,7 @@ pub(super) struct SharedVideo {
     gpu: ExternalGpuContext,
     frame: Option<VideoFrame>,
     target: Option<Arc<ExternalTexture>>,
+    cnn: Option<super::anime4k::Network>,
     first_surface: Option<ExternalSurface>,
     id: u64,
     revision: u64,
@@ -147,6 +148,7 @@ impl SharedVideo {
             frame: None,
             target: None,
             first_surface: None,
+            cnn: None,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             revision: 0,
         };
@@ -157,9 +159,14 @@ impl SharedVideo {
         video.first_surface = Some(video.render_size(
             video.frame.as_ref().unwrap().transform(Default::default()),
             Default::default(),
+            false,
         )?);
         eprintln!("Plico Player: FFmpeg Vulkan decode → libplacebo → wgpu shared texture");
         Ok(video)
+    }
+
+    pub(super) fn holds_at(&mut self, frame: VideoFrame, target: Duration) -> Result<bool, String> {
+        self.decoder.holds_at(frame, target)
     }
 
     pub(super) fn previous(&mut self, at: Duration) -> Result<Option<VideoFrame>, String> {
@@ -192,19 +199,45 @@ impl SharedVideo {
     ) -> Result<ExternalSurface, String> {
         match self.first_surface.take() {
             Some(surface)
-                if geometry == Default::default() && surface.dimensions() == transform.size =>
+                if !transform.second_field
+                    && geometry == Default::default()
+                    && surface.dimensions() == transform.size =>
             {
                 Ok(surface)
             }
-            _ => self.render_size(transform, geometry),
+            _ => self.render_size(transform, geometry, true),
         }
     }
 
-    fn render_size(
+    #[cfg(test)]
+    pub(super) fn using_wgsl(&self) -> bool {
+        self.cnn.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn render_glsl(
         &mut self,
         transform: crate::native::Transform,
         geometry: crate::playback::VideoSettings,
     ) -> Result<ExternalSurface, String> {
+        self.first_surface = None;
+        self.render_size(transform, geometry, false)
+    }
+
+    fn render_size(
+        &mut self,
+        mut transform: crate::native::Transform,
+        geometry: crate::playback::VideoSettings,
+        allow_compute: bool,
+    ) -> Result<ExternalSurface, String> {
+        let frames = self.decoder.render_frames(geometry)?;
+        let output_size = transform.size;
+        let compute = allow_compute
+            && geometry.anime4k != crate::playback::Anime4k::Off
+            && self
+                .decoder
+                .sdr_dimensions()
+                .is_some_and(|input| transform.split_cnn(input));
         let size = transform.size;
         if self
             .target
@@ -214,6 +247,18 @@ impl SharedVideo {
             self.replace_target(size)?;
         }
 
+        if compute.then_some(geometry.anime4k) != self.cnn.as_ref().map(|net| net.model) {
+            // Release the previous feature textures before allocating the new model.
+            self.cnn = None;
+            self.cnn = compute.then(|| {
+                super::anime4k::Network::new(
+                    &self.gpu.device,
+                    self.target.as_ref().unwrap().texture(),
+                    geometry.anime4k,
+                )
+            });
+            self.id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        }
         self.revision += 1;
         let queue = &self.gpu.queue;
         // Order every window submission that can read the previous revision before
@@ -227,7 +272,7 @@ impl SharedVideo {
         if unsafe {
             video_vulkan_render(
                 self.native.0.as_ptr(),
-                self.decoder.raw_frame(),
+                &frames,
                 self.revision,
                 &transform,
                 &geometry.color.adjustment(),
@@ -243,18 +288,24 @@ impl SharedVideo {
                 Some(self.revision),
                 vk::PipelineStageFlags::ALL_COMMANDS,
             );
-        queue.submit([]);
-        let target = self.target.as_ref().unwrap().clone();
+        // The compute submission consumes libplacebo's ready semaphore.
+        // Subsequent window draws and captures read its output on the same queue.
+        queue.submit(self.cnn.as_ref().map(|net| net.encode(&self.gpu.device)));
+        let target = match &self.cnn {
+            Some(net) => net.output.clone(),
+            None => self.target.as_ref().unwrap().clone(),
+        };
         Ok(ExternalSurface::new(
             self.id,
             self.revision,
-            size,
+            output_size,
             "wgpu",
             target,
         ))
     }
 
     fn replace_target(&mut self, [width, height]: [u32; 2]) -> Result<(), String> {
+        self.cnn = None;
         let device = &self.gpu.device;
         if self.target.is_some() {
             // Dimension changes are infrequent. Finish any use of the previous VkImage

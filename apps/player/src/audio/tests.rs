@@ -282,6 +282,7 @@ fn switch_output_device_after_callback_failure() {
     audio.set_mix(Mix {
         channels: Channels::Right,
         balance: -50,
+        ..Mix::default()
     });
     audio
         .retime(Duration::from_secs(1), Speed::DOUBLE, 50, None)
@@ -340,7 +341,14 @@ fn channel_routes_process_buffered_pcm_before_device_conversion() {
         (Channels::Right, -128, [-0.125, 0.]),
     ] {
         q.samples.extend([[0.5, -0.25]; 2]);
-        q.mixer.set(Mix { channels, balance }, 0);
+        q.mixer.set(
+            Mix {
+                channels,
+                balance,
+                ..Mix::default()
+            },
+            0,
+        );
         let mut frame = [0f32; 2];
         q.output(&mut frame, 2, Instant::now());
         assert_eq!(frame, expected);
@@ -357,6 +365,7 @@ fn routing_crossfade_retargets_mid_block_without_jumps() {
         Mix {
             channels: Channels::Swap,
             balance: 0,
+            ..Mix::default()
         },
         4,
     );
@@ -386,4 +395,195 @@ fn surround_center_reaches_both_speakers() {
             .iter()
             .all(|s| (s[0] - s[1]).abs() < 1e-5)
     );
+}
+
+#[test]
+#[ignore = "tools/test-replaygain.sh supplies tagged FLAC and Matroska audio"]
+fn replaygain_pcm() {
+    use ReplayGain::*;
+    let root = std::path::PathBuf::from(std::env::var_os("PLICO_TEST_REPLAYGAIN").unwrap());
+    let decoder = |name: &str, index| {
+        let path = CString::new(root.join(name).as_os_str().as_encoded_bytes()).unwrap();
+        crate::ffmpeg::Input::open(&path)
+            .unwrap()
+            .audio_track(index)
+            .unwrap()
+    };
+    // Consume real decoded samples through the output callback without opening a device.
+    let mut audio = Audio::new(decoder("tagged.flac", 0), None, None);
+    audio.set_gain(0.5);
+    let peak = |audio: &mut Audio| {
+        audio.tick().unwrap();
+        let mut q = audio.queue.lock().unwrap();
+        let mut output = [0f32; 960];
+        q.playing = true;
+        q.output(&mut output, 2, Instant::now());
+        q.playing = false;
+        output.into_iter().map(f32::abs).fold(0., f32::max)
+    };
+    let dry = peak(&mut audio);
+    assert!(dry > 0.01);
+    let check = |audio: &mut Audio, expected: f32| {
+        let ratio = peak(audio) / dry;
+        eprintln!("ReplayGain PCM ratio {ratio:.4} expected {expected}");
+        assert!((ratio - expected).abs() < 0.002);
+    };
+    // The reference above was measured at 50% volume.
+    audio.set_gain(2.);
+    check(&mut audio, 4.);
+    audio.set_gain(0.5);
+    for (mode, expected) in [(Track, 0.5), (Album, 0.25), (Off, 1.), (Album, 0.25)] {
+        audio.set_mix(Mix {
+            replay: mode,
+            ..Default::default()
+        });
+        check(&mut audio, expected);
+    }
+    for (name, index, expected) in [
+        ("dual.mka", 0, 1.25),
+        ("dual.mka", 1, 0.5),
+        ("plain.flac", 0, 1.),
+    ] {
+        audio
+            .retime(Duration::ZERO, Speed::NORMAL, 0, Some(decoder(name, index)))
+            .unwrap();
+        check(&mut audio, expected);
+    }
+}
+
+#[test]
+fn future_callbacks_do_not_move_the_clock_across_a_device_gap() {
+    let mut q = Queue::new(48_000);
+    q.playing = true;
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut output = [0_f32; 960];
+    // Only 5 ms of the first 10 ms block contain media. Two more blocks
+    // are submitted ahead of playback after a gap in the source queue.
+    q.samples.extend([[0.25; 2]; 240]);
+    q.output(&mut output, 2, start);
+    q.samples.extend([[0.5; 2]; 960]);
+    q.output(&mut output, 2, at(30));
+    q.output(&mut output, 2, at(40));
+    for (ms, expected) in [
+        (2, 96),
+        (5, 240),
+        (22, 240),
+        (30, 240),
+        (35, 480),
+        (45, 960),
+        (60, 1200),
+    ] {
+        assert_eq!(q.position(at(ms)), expected, "at {ms} ms");
+    }
+}
+
+#[test]
+fn callback_history_is_bounded_and_delayed_resume_preserves_cursor() {
+    let mut q = Queue::new(48_000);
+    q.playing = true;
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let capacity = q.anchors.capacity();
+    let mut output = [0_f32; 96];
+    for ms in 0..200 {
+        q.samples.extend([[0.1; 2]; 48]);
+        q.output(&mut output, 2, at(ms));
+    }
+    assert_eq!(q.anchors.capacity(), capacity);
+    assert_eq!(q.position(at(200)), 9600);
+    q.playing = false;
+    q.samples.extend([[0.1; 2]; 48]);
+    q.output(&mut output, 2, at(300));
+    assert_eq!(q.position(at(400)), 9600);
+    q.playing = true;
+    q.output(&mut output, 2, at(550));
+    assert_eq!(q.position(at(510)), 9600);
+    assert_eq!(q.position(at(551)), 9648);
+}
+
+#[test]
+fn limiter_follows_output_gain_across_callback_boundaries_without_changing_clock() {
+    let mut q = Queue::new(48000);
+    q.playing = true;
+    q.gain = 2.;
+    q.samples
+        .extend([[1., -0.25], [0.5, -0.25], [1., -0.25], [1., -0.5]]);
+    q.mixer.set(
+        Mix {
+            limiter: true,
+            ..Default::default()
+        },
+        0,
+    );
+    let now = Instant::now();
+    let mut frame = [0f32; 2];
+    q.output(&mut frame, 2, now);
+    assert_eq!(frame, [1., -0.25]);
+    q.output(&mut frame, 2, now);
+    assert_eq!(frame, [0.5, -0.25]);
+    q.mixer.set(Mix::default(), 0);
+    q.output(&mut frame, 2, now);
+    assert_eq!(frame, [1., -0.5]);
+    let mut mono = Queue::new(48000);
+    mono.playing = true;
+    mono.gain = 2.;
+    mono.mixer.set(
+        Mix {
+            limiter: true,
+            ..Default::default()
+        },
+        0,
+    );
+    mono.samples.push_back(q.samples.pop_front().unwrap());
+    mono.output(&mut frame[..1], 1, now);
+    assert_eq!(frame[0], 0.5);
+    assert_eq!(q.cursor, 3);
+    assert_eq!(mono.cursor, 1);
+}
+
+#[test]
+#[ignore = "tools/test-replaygain.sh creates a stereo 20 Hz test signal"]
+fn replaygain_pcm_linked_limiter_preserves_stereo_and_low_frequencies() {
+    let path = std::path::PathBuf::from(std::env::var_os("PLICO_TEST_REPLAYGAIN").unwrap())
+        .join("peak.flac");
+    let path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let decoder = crate::ffmpeg::Input::open(&path)
+        .unwrap()
+        .audio_track(0)
+        .unwrap();
+    let mut audio = Audio::new(decoder, None, None);
+    audio.set_gain(2.);
+    audio.set_mix(Mix {
+        limiter: true,
+        ..Default::default()
+    });
+    audio.tick().unwrap();
+    audio.play(true);
+    // Deliberately avoid aligning callback edges to waveform peaks.
+    let mut data = [0f32; 9600];
+    for block in data.chunks_mut(514) {
+        audio.queue.lock().unwrap().output(block, 2, Instant::now());
+    }
+    let mut max_error = 0f32;
+    for (i, frame) in data.as_chunks::<2>().0.iter().enumerate() {
+        let expected = (std::f32::consts::TAU * i as f32 / 2400.).cos();
+        max_error = max_error.max((frame[0] - expected).abs());
+        assert!((frame[0] + 4. * frame[1]).abs() < 0.0001);
+    }
+    eprintln!("20 Hz limited waveform maximum error {max_error}");
+    assert!(max_error < 0.001);
+    assert_eq!(audio.queue.lock().unwrap().cursor, 4800);
+    audio.set_mix(Mix::default());
+    audio
+        .retime(Duration::ZERO, Speed::NORMAL, 0, None)
+        .unwrap();
+    audio.tick().unwrap();
+    audio
+        .queue
+        .lock()
+        .unwrap()
+        .output(&mut data[..2], 2, Instant::now());
+    assert_eq!(data[0], 1.);
+    assert!((data[1] + 0.4).abs() < 0.0001);
 }

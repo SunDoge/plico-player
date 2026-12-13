@@ -86,6 +86,20 @@ pub(crate) fn parse(input: &str) -> Result<PathBuf, &'static str> {
     Ok(PathBuf::from(url.as_str()))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn system_title(path: &Path, title: Option<&str>) -> String {
+    title
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            display(path)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+}
+
 pub(crate) fn display(path: &Path) -> &Path {
     if is_url(path)
         && let Some(raw) = path.to_str()

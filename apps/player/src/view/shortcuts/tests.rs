@@ -24,15 +24,42 @@ fn keys_do_not_conflict_and_aliases_respect_modifiers_and_repeats() {
     for (name, modifiers, expected, repeat) in [
         (" ", Modifiers::empty(), Toggle, false),
         ("Space", Modifiers::empty(), Toggle, false),
+        ("0", Modifiers::empty(), Normal, false),
+        ("l", primary, EditLoop, false),
+        ("l", Modifiers::SHIFT, LoopChapter, false),
+        ("j", primary | Modifiers::SHIFT, CopyTime, false),
+        ("y", primary | Modifiers::SHIFT, CopySubtitle, false),
+        ("5", Modifiers::empty(), SeekPercent(50), false),
+        ("1", primary, Resize(SizeMode::Actual), false),
         ("ArrowRight", Modifiers::empty(), Seek(true), true),
         ("ArrowRight", Modifiers::SHIFT, Cue(true), false),
         ("ArrowRight", primary, Chapter(true), false),
+        ("ArrowLeft", Modifiers::ALT, Retrace(false), false),
+        ("ArrowRight", Modifiers::ALT, Retrace(true), false),
         ("s", Modifiers::empty(), Subtitle, false),
+        ("d", Modifiers::empty(), ToggleDanmaku, false),
+        ("d", primary, Danmaku, false),
         ("s", primary, Save, false),
         ("s", primary | Modifiers::SHIFT, Shuffle, false),
+        ("-", Modifiers::empty(), SubtitleSize(-1), true),
+        ("=", Modifiers::empty(), SubtitleSize(1), true),
+        ("+", Modifiers::SHIFT, SubtitleSize(1), true),
+        ("\\", Modifiers::empty(), SubtitleSize(0), false),
         ("x", Modifiers::empty(), SubtitleDelay(100), true),
         ("F1", Modifiers::empty(), Help, false),
         ("t", primary, AlwaysOnTop, false),
+        (
+            "r",
+            primary | Modifiers::SHIFT,
+            File(location::Operation::Reveal),
+            false,
+        ),
+        (
+            "c",
+            primary | Modifiers::SHIFT,
+            File(location::Operation::Copy),
+            false,
+        ),
         ("m", primary | Modifiers::SHIFT, Maximize, false),
     ] {
         let mut event = KeyEvent::logical(KeyPhase::Down, name, modifiers);
@@ -175,4 +202,25 @@ fn dedicated_transport_keys_prefer_physical_codes_and_only_seek_repeats() {
     assert_eq!(map.lookup(&combined), Some(Toggle));
     combined.modifiers = Modifiers::SHIFT;
     assert_eq!(map.lookup(&combined), None);
+}
+
+#[test]
+fn saved_digits_override_percentage_defaults_until_released() {
+    use plico_platform::{app_dirs::AppDirectories, preferences::Preferences};
+    let temp = tempfile::tempdir().unwrap();
+    let store = Preferences::new(&AppDirectories::isolated(temp.path(), temp.path()));
+    let event = KeyEvent::logical(KeyPhase::Down, "5", Modifiers::empty());
+    Keymap::default()
+        .change(Mute, Some(&event))
+        .unwrap()
+        .persist(&store)
+        .unwrap();
+    let map = Keymap::load(&store);
+    assert_eq!(map.lookup(&event), Some(Mute));
+    let half = map::bindings().find(|b| b.1 == SeekPercent(50)).unwrap();
+    assert!(map.keys(half).is_empty());
+    assert_eq!(
+        map.change(Mute, None).unwrap().lookup(&event),
+        Some(SeekPercent(50))
+    );
 }

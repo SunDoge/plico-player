@@ -1,5 +1,15 @@
 use super::*;
 
+pub(super) fn loop_range(
+    cue: &Cue,
+    timing: Timing,
+    duration: Option<Duration>,
+) -> Option<(Duration, Duration)> {
+    let start = timing.media(cue.start);
+    let end = timing.media(cue.end).min(duration.unwrap_or(Duration::MAX));
+    (start < end).then_some((start, end))
+}
+
 impl Transcript {
     #[component]
     pub(in crate::view) fn panel(
@@ -23,7 +33,7 @@ impl Transcript {
                 return;
             }
             let lane = self.active(state);
-            if state.primary.track.is_some() && state.secondary.track.is_some() {
+            if state.dual_subtitles() {
                 let mut choice = lane as usize;
                 if segmented(&mut choice, &["Primary", "Secondary"])
                     .fill_equally()
@@ -39,10 +49,32 @@ impl Transcript {
                 }
             }
             let subtitle = state.subtitle(lane);
-            let delay = subtitle.delay_ms;
+            let timing = subtitle.timing;
+            let delay = timing.delay_ms;
             let index = &mut self.indices[lane as usize];
             if index.revision != subtitle.revision {
                 text("Reading subtitles…").color(Color::Muted).show(ui);
+                return;
+            }
+            if let Scan::Confirm(error) = &index.scan {
+                if let Some(error) = error {
+                    text(error.as_str()).color(Color::Danger).wrap(true).show(ui);
+                }
+                text("Search embedded subtitles").weight(600).show(ui);
+                text("This reads the video again over the network. MP4 and MKV files only. The scan stops after about 512 MiB.")
+                    .wrap(true).color(Color::Muted).show(ui);
+                if button("Index stream").width_full().show(ui).clicked() {
+                    index.scan = Scan::Requested;
+                    action = Some(Action::Browse(lane));
+                }
+                return;
+            }
+            if let Scan::Reading(job) = &index.scan && job.network.is_some() {
+                text("Reading stream subtitles…").color(Color::Muted).show(ui);
+                if button("Cancel scan").width_full().show(ui).clicked() {
+                    job.cancel.store(true, Ordering::Relaxed);
+                    action = Some(Action::Browse(lane));
+                }
                 return;
             }
             if let Scan::Failed(error) = &index.scan {
@@ -77,38 +109,44 @@ impl Transcript {
                     if button("SRT…")
                         .ghost()
                         .padding_x(6.)
-                        .tooltip("Save the entire track with this delay as plain text subtitles")
+                        .tooltip("Save the entire track with this timing as plain text subtitles")
                         .disabled(index.cues.first().is_none_or(|c| c.picture))
                         .show(ui)
                         .clicked()
                     {
                         action = Some(Action::SaveSubtitles(Srt {
                             cues: index.cues.clone(),
-                            delay,
+                            timing,
                         }));
                     }
                     if button("Reset")
                         .ghost()
-                        .disabled(delay == 0)
+                        .disabled(timing == Timing::default())
                         .show(ui)
                         .clicked()
                     {
+                        index.calibration = Calibration::Off;
                         action = Some(Action::SyncSubtitle {
                             lane,
                             revision: subtitle.revision,
-                            delay_ms: 0,
+                            timing: Timing::default(),
                         });
                     }
                 });
+            if let Some(script) = &index.script
+                && button("Export styled ASS…").width_full().show(ui).clicked() {
+                action = Some(Action::SaveAss(script.clone(), timing));
+            }
+            index.calibration.controls(ui, timing);
             if index.matches.is_empty() {
                 text("No matching subtitles").color(Color::Muted).show(ui);
                 return;
             }
             let at = state.position;
-            let start = |i: usize| shifted(index.cues[index.matches[i]].start, delay);
+            let start = |i: usize| timing.media(index.cues[index.matches[i]].start);
             let next = index
                 .matches
-                .partition_point(|&i| shifted(index.cues[i].start, delay) <= at);
+                .partition_point(|&i| timing.media(index.cues[i].start) <= at);
             let current = next.saturating_sub(1);
             let now = ui.now();
             if input.submitted() {
@@ -145,7 +183,7 @@ impl Transcript {
                     .color(Color::Muted)
                     .show(ui);
                     for (label, forward) in [("Previous", false), ("Next", true)] {
-                        let target = index.adjacent(at, forward, delay, state.duration, true);
+                        let target = index.adjacent(at, forward, timing, state.duration, true);
                         if button(label)
                             .key(label)
                             .ghost()
@@ -171,7 +209,7 @@ impl Transcript {
                 let cue_index = index.matches[row_index];
                 let cue = &index.cues[cue_index];
                 let position = start(row_index);
-                let active = position <= at && at < shifted(cue.end, delay);
+                let active = position <= at && at < timing.media(cue.end);
                 row()
                     .size_full()
                     .padding_x(sidebar::FOCUS_SPACE)
@@ -205,24 +243,19 @@ impl Transcript {
                         {
                             action = Some(Action::Seek { position, now });
                         }
-                        let offset = crate::subtitles::Subtitle::sync_offset(at, cue.start);
-                        if button("Sync")
-                            .ghost()
-                            .padding_x(6.)
-                            .tooltip(if offset.is_some() {
-                                "Align this line with the current playback time"
-                            } else {
-                                "Choose a line within 60 seconds of the playhead"
-                            })
-                            .disabled(offset.is_none())
-                            .show(ui)
-                            .clicked()
-                            && let Some(delay_ms) = offset
-                        {
+                        let range = loop_range(cue, timing, state.duration);
+                        if let Some(clicked) = controls::loop_button(ui, controls::loop_tool(state, range), ["Loop subtitle", "Clear subtitle loop"]) {
+                            action = Some(clicked);
+                        }
+                        let mark = Mark {
+                            media: at,
+                            cue: cue.start,
+                        };
+                        if let Some(timing) = index.calibration.align_button(ui, timing, mark) {
                             action = Some(Action::SyncSubtitle {
                                 lane,
                                 revision: subtitle.revision,
-                                delay_ms,
+                                timing,
                             });
                         }
                     });

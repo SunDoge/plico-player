@@ -92,8 +92,8 @@ if [[ ${PLICO_TEST_VISIBILITY:-} == 1 ]]; then
     sleep .4
     expect PlaybackStatus Playing
     reveal_video
-    # This private display uses the initial 960x620 logical window at 1x.
-    xdotool windowfocus "$main" key ctrl+comma sleep .4 mousemove --window "$main" 680 204 click 1 sleep .3 key Escape
+    # Pause video when hidden. This private display uses the initial 960x620 logical window at 1x.
+    xdotool windowfocus "$main" key ctrl+comma sleep .4 mousemove --window "$main" 684 180 click 1 sleep .3 key Escape
     xdotool key ctrl+p
     mini=$(timeout 5 xdotool search --sync --onlyvisible --name 'Plico Player .* Mini' | head -1)
     cover_video
@@ -138,6 +138,11 @@ if [[ ${PLICO_TEST_VISIBILITY:-} == 1 ]]; then
     reveal_video
     echo "Window visibility controls passed"
 fi
+# A desktop request for boosted volume must respect the default ceiling.
+set_property Volume '<0.5>'
+expect Volume '<0.5>'
+set_property Volume '<1.75>'
+expect Volume '<1.0>'
 gdbus monitor --session --dest "$name" >"$work/events" &
 monitor=$!
 for _ in {1..100}; do
@@ -166,6 +171,12 @@ if [[ ${PLICO_TEST_SHORTCUTS:-} == 1 ]]; then
     xdotool key ctrl+p
     mini=$(timeout 5 xdotool search --sync --onlyvisible --name 'Plico Player .* Mini' | head -1)
     xdotool windowfocus "$mini" mousemove --window "$mini" 120 90 sleep .3
+    xdotool key m
+    expect Volume '<0.0>'
+    xdotool key Down sleep .2
+    expect Volume '<0.0>'
+    xdotool key m
+    expect Volume '<0.25>'
     xdotool keydown Shift click 5 keyup Shift
     expect Position "int64 7000000>"
     expect Volume '<0.25>'
@@ -180,6 +191,8 @@ if [[ ${PLICO_TEST_SHORTCUTS:-} == 1 ]]; then
     expect Volume '<0.25>'
     expect Rate '<1.5>'
     xdotool key Escape sleep .3 key m
+    expect Volume '<0.0>'
+    xdotool key Down sleep .2
     expect Volume '<0.0>'
     xdotool key m
     expect Volume '<0.25>'
@@ -276,6 +289,40 @@ if grep -Eq "'(Volume|Rate)': <1.0>" "$work/events"; then
     exit 1
 fi
 echo "MPRIS playback controls passed"
+if [[ ${PLICO_TEST_ARTWORK:-} == 1 ]]; then
+    ffmpeg -loglevel error -f lavfi -i anullsrc=d=30 -f lavfi -i testsrc2=s=300x240:r=1:d=1 \
+        -map 0:a -map 1:v -c:a libmp3lame -c:v mjpeg -disposition:v attached_pic "$work/song.mp3"
+    "${PLICO_TEST_PLAYER:-${CARGO_TARGET_DIR:-target}/debug/plico-player}" "$work/song.mp3" "$work/first.mp4" &
+    pid=$!
+    name=org.mpris.MediaPlayer2.plico_player.instance$pid
+    expect Metadata mpris:artUrl
+    player Pause
+    expect PlaybackStatus Paused
+    get_metadata() { call org.freedesktop.DBus.Properties.Get "$iface" Metadata; }
+    art_path() { get_metadata | python3 -c 'import re, sys, urllib.parse
+url = re.search(r"file://[^\x27]+", sys.stdin.read())[0]
+print(urllib.parse.unquote(urllib.parse.urlsplit(url).path))'; }
+    image=$(art_path)
+    [[ $(stat -c %a "$image") == 600 ]]
+    [[ $(ffprobe -v error -show_entries stream=codec_name,width,height -of csv=p=0 "$image") == png,300,240 ]]
+    player Next
+    expect Metadata first.mp4
+    [[ $(get_metadata) != *mpris:artUrl* ]]
+    for _ in {1..80}; do
+        if [[ ! -e $image ]]; then break; fi
+        sleep .05
+    done
+    [[ ! -e $image ]]
+    player Previous
+    expect Metadata mpris:artUrl
+    last_image=$(art_path)
+    [[ -f $last_image && $last_image != "$image" ]]
+    call org.mpris.MediaPlayer2.Quit >/dev/null
+    wait "$pid"
+    unset pid
+    [[ ! -e $last_image ]]
+    echo "MPRIS album artwork passed"
+fi
 if [[ ${PLICO_TEST_REBIND:-} == 1 ]]; then
     # Two separate processes share only this test's isolated preferences.
     for pass in record restart; do

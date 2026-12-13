@@ -46,14 +46,25 @@ fn video_angle_preserves_transport_and_rolls_back_unavailable_picture() {
     assert_eq!(initial.audio, Some(4));
     assert_eq!(initial.tracks.video_index, Some(0));
     #[cfg(target_os = "linux")]
-    if gpu.is_some() {
+    let test_hardware = gpu.is_some();
+    #[cfg(target_os = "macos")]
+    let test_hardware = true;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if test_hardware {
         for enabled in [true, false, true] {
             view.apply(Action::Settings(settings::Settings {
                 hardware_decode: enabled,
                 ..view.settings
             }));
             let state = wait(&mut view, |s| {
-                matches!(s.frame, Some(Picture::External(_))) == enabled
+                #[cfg(target_os = "macos")]
+                {
+                    s.videotoolbox == enabled
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    matches!(s.frame, Some(Picture::External(_))) == enabled
+                }
             });
             assert_eq!(state.state, State::Paused);
             assert_eq!(state.position, at);
@@ -76,6 +87,8 @@ fn video_angle_preserves_transport_and_rolls_back_unavailable_picture() {
         assert_eq!(state.position, at);
         assert_eq!(state.audio, initial.audio);
         assert_eq!(state.primary.caption.as_deref(), Some("All cameras"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(state.videotoolbox, active != 2);
         let picture = state.frame.unwrap();
         #[cfg(target_os = "linux")]
         assert_eq!(

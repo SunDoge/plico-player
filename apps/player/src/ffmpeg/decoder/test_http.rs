@@ -8,7 +8,7 @@ use std::{
 
 // Only the first GET can succeed. Any additional open or range request
 // for the same media will fail as soon as the listener is dropped.
-pub(super) fn serve_once(name: &'static str, data: Vec<u8>) -> (CString, thread::JoinHandle<()>) {
+pub(crate) fn serve_once(name: &'static str, data: Vec<u8>) -> (CString, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = CString::new(format!("http://{}/{name}", listener.local_addr().unwrap())).unwrap();
     let server = thread::spawn(move || {

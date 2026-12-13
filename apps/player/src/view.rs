@@ -12,19 +12,24 @@ use plico_platform::window::WindowCommand;
 
 mod bookmarks;
 mod capture;
+mod chapters;
 mod choice;
 mod controls;
+mod danmaku;
 mod toolbar;
 use choice::choice;
 mod equalizer;
 mod gestures;
 mod info;
 mod jump;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod launch;
+mod location;
 #[cfg(target_os = "linux")]
 mod mpris;
 mod music;
+#[cfg(any(target_os = "macos", test))]
+mod now_playing;
 mod outputs;
 mod pip;
 mod playlist;
@@ -53,6 +58,8 @@ const SEEK_TOLERANCE: Duration = Duration::from_millis(160);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
+    Danmaku,
+    Chapters,
     Bookmarks,
     Equalizer,
     Settings,
@@ -66,6 +73,9 @@ enum Panel {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Picker {
+    Locate,
+    ScreenshotFolder,
+    Danmaku,
     Clipboard,
     Open,
     Append,
@@ -79,11 +89,14 @@ enum Picker {
 impl Picker {
     fn title(self) -> Option<String> {
         let title = match self {
+            Self::Danmaku => "Load Bilibili danmaku",
+            Self::Locate => "Locate this media file",
             Self::Open => "Open media files or playlists",
             Self::Append => "Add to playlist",
             Self::Subtitle(Lane::Primary) => "Load subtitles",
             Self::Subtitle(Lane::Secondary) => "Load secondary subtitles",
             Self::Audio => "Load external audio",
+            Self::ScreenshotFolder => "Choose screenshot folder",
             Self::Folder => "Open folder",
             Self::AppendFolder => "Add folder to playlist",
             Self::SaveList => "Save playlist",
@@ -95,7 +108,7 @@ impl Picker {
     fn request(self, has_files: bool) -> Option<EffectPayload> {
         let title = self.title();
         Some(match self {
-            Self::Folder | Self::AppendFolder => {
+            Self::Folder | Self::AppendFolder | Self::ScreenshotFolder => {
                 EffectPayload::DialogPickDirectory(PickDirectoryRequest {
                     title,
                     ..Default::default()
@@ -112,30 +125,43 @@ impl Picker {
                 ..Default::default()
             }),
             Self::Clipboard => EffectPayload::ClipboardRead,
-            Self::Open | Self::Append | Self::Subtitle(_) | Self::Audio => {
-                EffectPayload::DialogOpen(OpenDialogRequest {
-                    title,
-                    multiple: matches!(self, Self::Open | Self::Append),
-                    filters: if self == Self::Audio {
-                        vec![DialogFilter {
-                            name: "Audio".into(),
-                            extensions: crate::ffmpeg::AUDIO_EXTENSIONS
-                                .iter()
-                                .copied()
-                                .map(String::from)
-                                .collect(),
-                        }]
-                    } else if matches!(self, Self::Subtitle(_)) {
-                        vec![DialogFilter {
-                            name: "Subtitles".into(),
-                            extensions: crate::ffmpeg::SUBTITLE_EXTENSIONS.map(String::from).into(),
-                        }]
-                    } else {
-                        vec![]
-                    },
-                    ..Default::default()
-                })
-            }
+            Self::Locate
+            | Self::Open
+            | Self::Append
+            | Self::Subtitle(_)
+            | Self::Audio
+            | Self::Danmaku => EffectPayload::DialogOpen(OpenDialogRequest {
+                title,
+                multiple: matches!(self, Self::Open | Self::Append),
+                filters: if self == Self::Locate {
+                    vec![DialogFilter {
+                        name: "Video and audio".into(),
+                        extensions: playlist::media_extensions(),
+                    }]
+                } else if self == Self::Danmaku {
+                    vec![DialogFilter {
+                        name: "Bilibili XML".into(),
+                        extensions: vec!["xml".into()],
+                    }]
+                } else if self == Self::Audio {
+                    vec![DialogFilter {
+                        name: "Audio".into(),
+                        extensions: crate::ffmpeg::AUDIO_EXTENSIONS
+                            .iter()
+                            .copied()
+                            .map(String::from)
+                            .collect(),
+                    }]
+                } else if matches!(self, Self::Subtitle(_)) {
+                    vec![DialogFilter {
+                        name: "Subtitles".into(),
+                        extensions: crate::ffmpeg::SUBTITLE_EXTENSIONS.map(String::from).into(),
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            }),
         })
     }
 }
@@ -144,27 +170,54 @@ enum Action {
     Sleep(sleep::Mode),
     Shortcuts,
     UpdateKeys(shortcuts::Keymap),
-    CycleSubtitle,
+    Cycle(crate::playback::TrackCycle),
+    Retrace(bool),
     Bookmark(Duration),
     Url,
+    ResolvePage(PathBuf),
+    RefreshPage,
+    ReplaceStream(PathBuf, playlist::WebEntry),
+    SubtitleUrl(Lane),
+    FetchSubtitle(PathBuf),
     CancelStream,
-    RetryStream,
+    RetryPlayback,
     Jump,
+    EditLoop,
+    CopyTime,
+    CopySubtitle(String, Duration),
     Output(crate::audio::OutputId),
+    StartupOutput(crate::audio::OutputId),
     RefreshOutputs,
     Settings(settings::Settings),
     Capture,
     CaptureSubtitles,
+    QuickCapture(bool),
+    ClearScreenshotFolder,
+    CopyFrame(bool),
     SaveSubtitles(transcript::Srt),
+    SaveAss(
+        std::sync::Arc<crate::ffmpeg::AssScript>,
+        crate::subtitles::Timing,
+    ),
+    SaveOriginal(std::sync::Arc<tempfile::TempPath>),
     Tool(VideoTool),
     Navigate(Navigation),
+    ToggleDanmaku,
+    DanmakuChanged,
+    RemoveDanmaku,
+    SaveDanmaku(danmaku::Format),
     Choose(Picker),
     Open(Vec<PathBuf>),
-    AppendUrl(PathBuf),
+    OpenRecent(PathBuf),
+    File(location::Operation, PathBuf),
+    WebMedia(PathBuf, playlist::WebEntry, bool),
+    Append(Vec<PathBuf>),
     ReviewList(bool),
     Select(usize),
+    SelectAt(usize, Duration),
     Edit(usize, playlist::Edit),
     Arrange(playlist::Arrange),
+    Bulk(playlist::Bulk),
     Repeat,
     Shuffle,
     Skip(bool),
@@ -175,16 +228,19 @@ enum Action {
     VideoTrack(i32),
     Audio(Option<i32>),
     Subtitle(Lane, Option<usize>),
+    SwapSubtitles,
+    ReloadSubtitle(Lane, u64),
     Charset(Lane, usize, crate::subtitles::Charset),
     Browse(Lane),
     StepCue(bool),
-    CaptionStyle(tracks::Style),
+    CaptionStyle(tracks::Styles),
+    QueueLanguages(tracks::QueueLanguages),
     Visibility(visibility::Visibility),
     Delay(Lane, Option<i32>),
     SyncSubtitle {
         lane: Lane,
         revision: u64,
-        delay_ms: i32,
+        timing: crate::subtitles::Timing,
     },
     AudioDelay(Option<i32>),
     Pip,
@@ -212,15 +268,19 @@ pub(crate) struct PlayerView {
     output: crate::audio::OutputId,
     #[cfg(target_os = "linux")]
     media_session: mpris::Session,
+    #[cfg(target_os = "macos")]
+    media_session: now_playing::Session,
     render_context: crate::native::RenderContext,
     stopping: Vec<std::thread::JoinHandle<()>>,
     list: playlist::Playlist,
     panel: Option<Panel>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     launcher: Option<launch::Launcher>,
     initial_open: bool,
+    suppress_playlist_save: bool,
     sleep: sleep::Timer,
     hold_end: bool,
+    auto_skips_left: usize,
     queue_task: Option<playlist::jobs::Task>,
     list_review: Option<playlist::review::Review>,
     series_scan: Option<playlist::series::Scan>,
@@ -231,18 +291,22 @@ pub(crate) struct PlayerView {
     visibility: visibility::Visibility,
     sizing: sizing::WindowSizing,
     requested_size: Option<SizeMode>,
+    opening_window: sizing::OnOpen,
     fullscreen: bool,
     always_on_top: bool,
     controls_visible: bool,
     hidden: bool,
     pending_hidden: Option<bool>,
+    fast_forward: Option<Speed>,
+    pending_fast_forward: Option<Speed>,
     jump: Option<jump::Dialog>,
     speed_input: Option<String>,
-    url: Option<String>,
+    url: Option<url_dialog::Dialog>,
     shortcut_search: Option<String>,
     keymap: shortcuts::Keymap,
     key_editor: Option<shortcuts::Editor>,
     key_store: Option<plico_platform::preferences::Preferences>,
+    feedback: Option<crate::playback::Feedback>,
     notice: Option<(Duration, String)>,
     input_epoch: u64,
     #[cfg(target_os = "linux")]
@@ -256,6 +320,7 @@ pub(crate) struct PlayerView {
     path: Option<PathBuf>,
     load_error: Option<String>,
     settings: settings::Settings,
+    eq_presets: equalizer::Presets,
     preferences: Option<crate::preferences::Writer<settings::Settings>>,
     thumbnails: preview::Thumbnails,
     transcript: transcript::Transcript,
@@ -264,7 +329,9 @@ pub(crate) struct PlayerView {
     pending: Option<Action>,
     effects: EffectQueue,
     chooser: Option<(EffectId, Picker)>,
+    danmaku: danmaku::Danmaku,
     capture: capture::Capture,
+    location: location::Location,
     refresh: bool,
     wake: Option<plico_desktop::WakeCallback>,
 }
@@ -273,6 +340,8 @@ impl Drop for PlayerView {
     fn drop(&mut self) {
         self.pip.wake();
         self.stop();
+        self.save_playlist_session();
+        self.url = None;
         self.finish_playlist();
         // Native decoder teardown must finish before the process unloads its libraries.
         for worker in self.stopping.drain(..) {
@@ -297,8 +366,27 @@ impl PlayerView {
     }
 
     fn stop(&mut self) {
+        self.auto_skips_left = 0;
+        self.opening_window = sizing::OnOpen::Keep;
+        self.requested_size = None;
+        self.fast_forward = None;
+        self.pending_fast_forward = None;
+        self.danmaku.cancel();
+        if self
+            .url
+            .as_ref()
+            .is_some_and(url_dialog::Dialog::session_bound)
+        {
+            self.url = None;
+        }
         self.clear_transcript();
-        if matches!(self.chooser, Some((_, Picker::Subtitle(_) | Picker::Audio))) {
+        if matches!(
+            self.chooser,
+            Some((
+                _,
+                Picker::Locate | Picker::Subtitle(_) | Picker::Audio | Picker::Danmaku
+            ))
+        ) {
             self.chooser = None;
         }
         self.stopping.extend(self.thumbnails.stop());
@@ -329,10 +417,19 @@ impl PlayerView {
     }
 
     fn select(&mut self, index: usize) {
+        self.select_at(index, None);
+    }
+
+    fn select_at(&mut self, index: usize, at: Option<Duration>) {
         if let Some(path) = self.list.files.get(index).cloned() {
             self.initial_open = false;
             self.list.choose(index);
-            self.open(path, None);
+            self.open(path, at.map(|position| (position, true)));
+            // An explicit start skips History::begin. Release any suppression
+            // only after stop() has checkpointed the outgoing item.
+            if at.is_some() {
+                self.history.start_recording();
+            }
         }
     }
 
@@ -348,13 +445,27 @@ impl PlayerView {
         playing: bool,
         retry: Option<std::sync::Arc<crate::playback::Retry>>,
     ) {
+        let new_item = retry.is_none() && self.path.as_ref() != Some(&path);
+        if new_item {
+            self.danmaku.clear();
+            if self.panel == Some(Panel::Danmaku) {
+                self.panel = None;
+            }
+        }
         self.stop();
-        let attachments = if self.list.files.get(self.list.current) == Some(&path) {
-            self.list.current_subtitles().to_vec()
+        let mut languages = self.settings.languages;
+        let (attachments, caption_setup, geometry, xml) = if self.list.current_matches(&path) {
+            languages = self.list.languages.apply(languages);
+            (
+                self.list.current_subtitles().to_vec(),
+                self.list.current_captions(),
+                self.list.current_picture(),
+                self.list.danmaku.get(&self.list.current).cloned(),
+            )
         } else {
-            Vec::new()
+            Default::default()
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.media_session.new_track();
         self.hidden = false;
         self.hold_end = false;
@@ -363,12 +474,16 @@ impl PlayerView {
         self.jump = None;
         self.speed_input = None;
         self.input_epoch = self.input_epoch.wrapping_add(1);
+        self.feedback = None;
         self.notice = None;
         let path = if crate::media::is_url(&path) {
             path
         } else {
             std::path::absolute(&path).unwrap_or(path)
         };
+        if self.panel == Some(Panel::Chapters) {
+            self.panel = None;
+        }
         self.bookmarks.open(&path);
         let position = position.unwrap_or_else(|| {
             let resume = self.history.begin(&path);
@@ -394,16 +509,35 @@ impl PlayerView {
                 crate::gpu::Presenter::new(gpu, wake, self.shader_cache.clone())
             })
             .unzip();
+        let web = self
+            .list
+            .web
+            .get(&self.list.current)
+            .filter(|_| self.list.files.get(self.list.current) == Some(&path));
+        if let Some(entry) = web
+            && let Some(page) = entry.bili.as_deref()
+        {
+            self.danmaku
+                .suggest(page, entry.load_danmaku, self.wake.clone());
+        }
         match Playback::open(
             &path,
             crate::playback::Start {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 hardware_decode: self.settings.hardware_decode,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                keep_awake: self.settings.keep_awake,
+                web_title: web.and_then(|w| w.title.clone()),
+                web_audio: web.and_then(|w| w.audio.clone()),
+                geometry,
+                caption_setup,
+                angle: self.list.current_angle(&path),
+                soundtracks: self.list.current_soundtracks(&path),
                 attachments,
                 retry,
                 output: self.output.clone(),
                 render_context: self.render_context.clone(),
-                languages: self.settings.languages,
+                languages,
                 auto_subtitles: self.settings.auto_subtitles,
                 gain: self.settings.volume.gain(),
                 mix: self.settings.mix,
@@ -422,6 +556,18 @@ impl PlayerView {
                     self.presenter = presenter;
                 }
                 playback.set_caption_style(self.settings.caption_style);
+                if self.settings.watch_subtitles {
+                    playback.watch_subtitles(true);
+                }
+                if new_item && !self.fullscreen && !self.pip.active() {
+                    self.opening_window = self.settings.on_open;
+                }
+                if !self.danmaku.open_attachment(xml, self.wake.clone())
+                    && new_item
+                    && self.settings.auto_danmaku
+                {
+                    self.danmaku.discover(&path, self.wake.clone());
+                }
                 self.playback = Some(playback);
                 self.path = Some(path);
             }
@@ -446,14 +592,22 @@ impl PlayerView {
 
     fn apply(&mut self, action: Action) -> bool {
         let previous = self.settings;
-        #[cfg(target_os = "linux")]
+        if matches!(
+            action,
+            Action::Resize(_) | Action::Fullscreen | Action::Maximize
+        ) {
+            self.opening_window = sizing::OnOpen::Keep;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let queue_change = matches!(
             action,
             Action::Repeat
                 | Action::Shuffle
                 | Action::Edit(..)
                 | Action::Arrange(_)
-                | Action::AppendUrl(_)
+                | Action::Bulk(_)
+                | Action::WebMedia(..)
+                | Action::Append(_)
                 | Action::ReviewList(true)
         );
         match action {
@@ -475,48 +629,98 @@ impl PlayerView {
             }
             Action::Sleep(mode) => self.set_timer(mode),
             Action::Shortcuts => self.shortcut_search = Some(String::new()),
-            Action::CycleSubtitle => {
+            Action::Cycle(track) => {
                 if let Some(playback) = &self.playback {
-                    playback.cycle_subtitle();
+                    playback.cycle_track(track);
                 }
             }
-            Action::Url => self.url = Some(String::new()),
-            Action::RetryStream => return self.retry_stream(),
+            Action::Url => self.url = Some(Default::default()),
+            Action::SubtitleUrl(lane) => self.url = Some(url_dialog::Dialog::subtitles(lane)),
+            Action::FetchSubtitle(url) => self.fetch_subtitle(url),
+            Action::RefreshPage => self.refresh_page(),
+            Action::ReplaceStream(path, entry) => self.replace_stream(path, entry),
+            Action::ResolvePage(page) => self.resolve_page(page),
+            Action::RetryPlayback => return self.retry_playback(),
             Action::CancelStream => {
                 self.stop();
                 self.close_pip();
                 self.path = None;
+                self.danmaku.clear();
                 self.panel = None;
                 self.load_error = None;
             }
             Action::Bookmark(now) => return self.add_bookmark(now),
-            Action::Jump => {
+            Action::CopySubtitle(text, now) => {
+                if text.is_empty() {
+                    self.notify(now, "No subtitle text at this position".into());
+                } else {
+                    self.copy_text(text, "Could not copy subtitles");
+                    self.notify(now, "Subtitle text copied".into());
+                }
+            }
+            Action::CopyTime => {
+                let Some(player) = &self.playback else {
+                    return false;
+                };
+                let time = self.timeline_position(&player.snapshot());
+                self.copy_text(jump::timestamp(time), "Could not copy the playback time");
+            }
+            Action::Jump | Action::EditLoop => {
                 let Some(playback) = &self.playback else {
                     return false;
                 };
                 let state = playback.snapshot();
                 self.jump = jump::Dialog::new(&state, self.timeline_position(&state));
+                if matches!(action, Action::EditLoop)
+                    && let Some(dialog) = &mut self.jump
+                {
+                    dialog.edit_loop(state.region);
+                }
                 return self.jump.is_some();
             }
             Action::Settings(settings) => {
+                self.refresh |= gestures::InputConfig::from(&self.settings) != (&settings).into();
+                if self.settings.network_previews
+                    && !settings.network_previews
+                    && self.path.as_deref().is_some_and(crate::media::is_url)
+                {
+                    self.stopping.extend(self.thumbnails.stop());
+                }
                 if !settings.auto_series {
                     self.series_scan = None;
                 }
+                self.danmaku.display.opacity = settings.danmaku_opacity;
                 self.settings = settings;
             }
             Action::Choose(picker) => self.choose_file(picker),
-            Action::AppendUrl(path) => self.accept_files(vec![path], true),
+            Action::WebMedia(path, entry, append) => self.install_web(path, entry, append),
+            Action::Append(files) => self.accept_files(files, true),
             Action::ReviewList(accept) => self.resolve_list(accept),
+            Action::File(op, path) => self.file_action(op, path),
+            Action::OpenRecent(path) => self.open_recent(path),
             Action::Open(files) => self.accept_files(files, false),
             Action::Select(index) => self.select(index),
+            Action::SelectAt(index, at) => self.select_at(index, Some(at)),
             Action::Edit(index, edit) => self.edit_queue(index, edit),
+            Action::Bulk(op) => self.edit_selected(op),
             Action::Arrange(order) => {
                 self.series_scan = None;
                 self.list.arrange(order);
             }
-            Action::Forget(path) => self.history.forget(&path, self.path.as_deref()),
-            Action::ClearHistory => self.history.clear(),
-            Action::ToggleHistory => self.history.toggle(),
+            Action::Forget(path) => {
+                self.history.forget(&path, self.path.as_deref());
+                self.clear_playlist_session();
+            }
+            Action::ClearHistory => {
+                self.history.clear();
+                self.clear_playlist_session();
+            }
+            Action::ToggleHistory => {
+                self.history.toggle();
+                if !self.history.enabled() {
+                    self.clear_playlist_session();
+                }
+            }
             Action::Shuffle => {
                 self.list.toggle_shuffle();
             }
@@ -527,6 +731,21 @@ impl PlayerView {
                 self.select(index);
             }
             Action::Repeat => self.list.repeat = self.list.repeat.cycle(),
+            Action::SaveDanmaku(format) => self.save_danmaku(format),
+            Action::RemoveDanmaku => {
+                self.list.danmaku.remove(&self.list.current);
+                self.refresh = true;
+            }
+            Action::DanmakuChanged => {
+                self.settings.danmaku_opacity = self.danmaku.display.opacity;
+                self.refresh = true;
+            }
+            Action::ToggleDanmaku => {
+                if !self.danmaku.toggle() {
+                    self.panel = Some(Panel::Danmaku);
+                }
+                self.refresh = true;
+            }
             Action::Panel(panel) => {
                 self.bookmarks.cancel_edit();
                 self.panel = (self.panel != Some(panel)).then_some(panel);
@@ -535,6 +754,12 @@ impl PlayerView {
                 }
                 if self.panel == Some(Panel::Tracks) {
                     self.outputs.refresh(self.wake.clone());
+                }
+            }
+            Action::StartupOutput(id) => {
+                if let Some(store) = &self.key_store {
+                    self.outputs.set_startup(store, id);
+                    self.refresh = true;
                 }
             }
             Action::RefreshOutputs => self.outputs.refresh(self.wake.clone()),
@@ -557,6 +782,7 @@ impl PlayerView {
                 self.visibility = next;
                 self.refresh = true;
             }
+            Action::QueueLanguages(languages) => self.list.languages = languages,
             Action::CaptionStyle(style) => self.settings.caption_style = style,
             Action::AudioDelay(delta) => {
                 if let Some(playback) = &self.playback {
@@ -571,11 +797,11 @@ impl PlayerView {
             Action::SyncSubtitle {
                 lane,
                 revision,
-                delay_ms,
+                timing,
             } => {
                 if let Some(playback) = &self.playback {
                     self.transcript.cancel_step();
-                    playback.sync_subtitle(lane, revision, delay_ms);
+                    playback.sync_subtitle(lane, revision, timing);
                 }
             }
             Action::Browse(lane) => {
@@ -598,6 +824,17 @@ impl PlayerView {
             Action::Charset(lane, track, charset) => {
                 if let Some(playback) = &self.playback {
                     playback.charset(lane, track, charset);
+                }
+            }
+            Action::ReloadSubtitle(lane, revision) => {
+                if let Some(playback) = &self.playback {
+                    playback.reload_subtitle(lane, revision);
+                }
+            }
+            Action::SwapSubtitles => {
+                if let Some(playback) = &self.playback {
+                    self.transcript.cancel_step();
+                    playback.swap_subtitles();
                 }
             }
             Action::Subtitle(lane, index) => {
@@ -634,26 +871,49 @@ impl PlayerView {
                     )));
             }
             Action::CustomSpeed => self.speed_input = Some(String::new()),
-            Action::Speed(speed) => self.settings.speed = speed,
+            Action::Speed(speed) => {
+                if self.fast_forward.take().is_some() {
+                    self.input_epoch = self.input_epoch.wrapping_add(1);
+                    if speed == self.settings.speed
+                        && let Some(playback) = &self.playback
+                    {
+                        playback.set_speed(speed);
+                    }
+                }
+                self.settings.speed = speed;
+            }
+            Action::SaveAss(script, timing) => self.save_ass(script, timing),
             Action::SaveSubtitles(srt) => self.save_subtitles(srt),
-            Action::Capture => self.capture_frame(false),
-            Action::CaptureSubtitles => self.capture_frame(true),
+            Action::SaveOriginal(file) => self.save_original(file),
+            Action::QuickCapture(subs) => self.capture_frame(subs, capture::Destination::Quick),
+            Action::ClearScreenshotFolder => self.set_screenshot_folder(None),
+            Action::Capture => self.capture_frame(false, capture::Destination::Dialog),
+            Action::CaptureSubtitles => self.capture_frame(true, capture::Destination::Dialog),
+            Action::CopyFrame(subtitles) => {
+                self.capture_frame(subtitles, capture::Destination::Clipboard)
+            }
             Action::Navigate(delta) => {
                 if let Some(playback) = &self.playback {
                     playback.navigate(delta);
                 }
             }
             Action::Tool(tool) => {
+                if matches!(tool, VideoTool::LoopRange(..)) {
+                    self.transcript.cancel_step();
+                    self.seek_preview = None;
+                }
                 if let Some(playback) = &self.playback {
                     playback.tool(tool);
                 }
             }
             Action::SetPlaying(playing) => {
+                self.auto_skips_left = 0;
                 if let Some(playback) = &self.playback {
                     playback.set_playing(playing);
                 }
             }
             Action::Stop => {
+                self.auto_skips_left = 0;
                 self.transcript.cancel_step();
                 self.scrubbing = None;
                 self.seek_preview = None;
@@ -663,9 +923,18 @@ impl PlayerView {
                 }
             }
             Action::Toggle => {
+                self.auto_skips_left = 0;
                 self.input_epoch = self.input_epoch.wrapping_add(1);
                 if let Some(playback) = &self.playback {
                     playback.toggle();
+                }
+            }
+            Action::Retrace(forward) => {
+                self.transcript.cancel_step();
+                self.scrubbing = None;
+                self.seek_preview = None;
+                if let Some(playback) = &self.playback {
+                    playback.retrace(forward);
                 }
             }
             Action::Seek { position, now } => {
@@ -679,9 +948,16 @@ impl PlayerView {
             Action::Volume(level) => self.settings.volume.set(level),
         }
         if let Some(playback) = &self.playback {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if previous.keep_awake != self.settings.keep_awake {
+                playback.set_keep_awake(self.settings.keep_awake);
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if previous.hardware_decode != self.settings.hardware_decode {
                 playback.set_hardware_decode(self.settings.hardware_decode);
+            }
+            if previous.watch_subtitles != self.settings.watch_subtitles {
+                playback.watch_subtitles(self.settings.watch_subtitles);
             }
             if previous.caption_style != self.settings.caption_style {
                 self.refresh = true;
@@ -700,13 +976,19 @@ impl PlayerView {
                 playback.set_gain(self.settings.volume.gain());
             }
         }
+        if self.panel != Some(Panel::Playlist) {
+            self.list.selection = None;
+        }
         // A paused decoder may not wake the host again after a UI-only change.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if queue_change
             || previous.volume != self.settings.volume
             || previous.speed != self.settings.speed
         {
             self.sync_media_session();
+        }
+        if previous.restore_playlist && !self.settings.restore_playlist {
+            self.clear_playlist_session();
         }
         if previous != self.settings
             && let Some(writer) = &self.preferences
@@ -809,6 +1091,32 @@ impl PlayerView {
                             .show(ui);
                         if network {
                             Self::stream_actions(ui, &mut self.pending, self.playback.is_some());
+                            if self.list.current_web().is_some()
+                                && button("Refresh web stream…").show(ui).clicked()
+                            {
+                                self.pending = Some(Action::RefreshPage);
+                            }
+                        } else if self.playback.is_some() {
+                            if button("Retry").primary().show(ui).clicked() {
+                                self.pending = Some(Action::RetryPlayback);
+                            }
+                            if self
+                                .path
+                                .as_deref()
+                                .is_some_and(|path| self.list.current_matches(path))
+                                && button("Locate file…")
+                                    .disabled(self.queue_task.is_some() || self.chooser.is_some())
+                                    .show(ui)
+                                    .clicked()
+                            {
+                                self.pending = Some(Action::Choose(Picker::Locate));
+                            }
+                        }
+                        if state.state == State::Failed
+                            && self.list.can_step(true)
+                            && button("Skip to next").show(ui).clicked()
+                        {
+                            self.pending = Some(Action::Skip(true));
                         }
                     });
             } else if state.music() {
@@ -816,7 +1124,7 @@ impl PlayerView {
                     ui,
                     state,
                     self.path.as_deref().map(crate::media::display),
-                    self.settings.caption_style,
+                    self.settings.caption_style.primary,
                 );
             } else if let Some(frame) = &state.frame {
                 if self.pip.active() {
@@ -830,6 +1138,7 @@ impl PlayerView {
                         frame,
                         self.settings.caption_style,
                         self.floating_controls(state),
+                        &self.danmaku.display,
                     );
                 }
             } else if self.queue_task.is_some() {
@@ -872,8 +1181,9 @@ fn picture(
     ui: &mut Ui<'_>,
     state: &Snapshot,
     frame: &Picture,
-    style: tracks::Style,
+    styles: tracks::Styles,
     immersive: bool,
+    dm: &danmaku::Display,
 ) {
     match frame {
         Picture::Bitmap(frame) => bitmap(frame)
@@ -886,10 +1196,12 @@ fn picture(
             .size_full()
             .show(ui),
     };
+    dm.show(ui, state, frame);
     for (lane, track) in [
         (Lane::Primary, &state.primary),
         (Lane::Secondary, &state.secondary),
     ] {
+        let style = styles.for_lane(lane);
         if let Some(layer) = &track.styled {
             ui.widget(styled::Overlay {
                 layer: layer.clone(),
@@ -920,15 +1232,28 @@ impl TreeView for PlayerView {
 
     #[component]
     fn show(&mut self, ui: &mut Ui<'_>) {
+        // If the video region disappears (PiP, music, loading), release the hold.
+        self.pending_fast_forward = None;
         let state = self.visible_snapshot().unwrap_or_default();
+        self.playback_feedback(ui.now(), &state);
+        if let Some(message) = self.capture.message.take() {
+            self.notify(ui.now(), message);
+        }
         let title = self
-            .path
-            .as_ref()
-            .and_then(|path| crate::media::display(path).file_name())
-            .map_or_else(
-                || "Plico Player".into(),
-                |name| name.to_string_lossy().into_owned(),
-            );
+            .list
+            .web
+            .get(&self.list.current)
+            .filter(|_| self.path.as_ref() == self.list.files.get(self.list.current))
+            .and_then(|entry| entry.title.clone())
+            .unwrap_or_else(|| {
+                self.path
+                    .as_ref()
+                    .and_then(|path| crate::media::display(path).file_name())
+                    .map_or_else(
+                        || "Plico Player".into(),
+                        |name| name.to_string_lossy().into_owned(),
+                    )
+            });
         // Report edges only. A deliberate Play while hidden must survive
         // subsequent declarations, even during continuous playback.
         let hidden = self.settings.pause_when_hidden && ui.window_occluded() && !self.pip.active();
@@ -941,12 +1266,7 @@ impl TreeView for PlayerView {
             .gap(8.)
             .background(Color::Surface)
             .show(ui, |ui, response| {
-                let files: Vec<_> = response
-                    .dropped
-                    .iter()
-                    .flat_map(|drop| &drop.data)
-                    .flat_map(local_paths)
-                    .collect();
+                let files = dropped_files(&response.dropped);
                 if !files.is_empty() {
                     self.pending = Some(Action::Open(files));
                 }
@@ -983,6 +1303,26 @@ impl TreeView for PlayerView {
             });
         // A narrow sidebar can replace the entire video stage.
         self.requested_size = None;
+        // The first picture may replace the loading layout with a new stage.
+        // Measure on the following frame, including when opening paused.
+        if self.opening_window != sizing::OnOpen::Keep {
+            if self.fullscreen || self.pip.active() || state.music() || state.state == State::Failed
+            {
+                self.opening_window = sizing::OnOpen::Keep;
+            } else if state.frame.is_some() {
+                match std::mem::take(&mut self.opening_window) {
+                    sizing::OnOpen::Fullscreen if self.pending.is_none() => {
+                        self.pending = Some(Action::Fullscreen)
+                    }
+                    sizing::OnOpen::Fit => self.requested_size = Some(SizeMode::Fit),
+                    sizing::OnOpen::Actual => self.requested_size = Some(SizeMode::Actual),
+                    _ => {}
+                }
+                if self.requested_size.is_some() {
+                    ui.request_animation_frame();
+                }
+            }
+        }
         self.jump_dialog(ui);
         self.speed_dialog(ui);
         self.url_dialog(ui);
@@ -991,16 +1331,24 @@ impl TreeView for PlayerView {
     }
 
     fn commit_declaration(&mut self) -> bool {
+        if self.fast_forward != self.pending_fast_forward {
+            self.fast_forward = self.pending_fast_forward;
+            if let Some(player) = &self.playback {
+                player.set_speed(self.fast_forward.unwrap_or(self.settings.speed));
+            }
+        }
         if let Some(hidden) = self.pending_hidden.take()
             && let Some(player) = &self.playback
         {
             self.hidden = hidden;
             player.set_hidden(hidden);
         }
-        self.pending.take().is_some_and(|action| self.apply(action))
+        let changed = self.pending.take().is_some_and(|action| self.apply(action));
+        self.schedule_durations() || changed
     }
 
     fn discard_declaration(&mut self) {
+        self.pending_fast_forward = None;
         self.pending_hidden = None;
         self.pending = None;
     }
@@ -1017,8 +1365,8 @@ impl TreeView for PlayerView {
         if let Some(playback) = &self.playback {
             playback.set_wake_callback(wake.clone());
         }
-        #[cfg(target_os = "linux")]
-        if let Some(launcher) = &self.launcher {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(launcher) = &mut self.launcher {
             launcher.connect(wake.clone());
         }
         self.wake = Some(wake);
@@ -1058,18 +1406,26 @@ impl TreeView for PlayerView {
         if self.initial_open {
             self.initial_open = false;
             let paths = std::mem::take(&mut self.list.files);
-            self.accept_files(paths, false);
+            if paths.is_empty() {
+                self.restore_playlist_session();
+            } else {
+                self.accept_files(paths, false);
+            }
             self.refresh = true;
         }
     }
 
     fn poll_updates(&mut self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.poll_media_keys();
         self.poll_pip();
         self.poll_capture();
+        self.poll_location();
+        self.refresh |= self.poll_danmaku();
         self.poll_playlist();
-        #[cfg(target_os = "linux")]
+        self.refresh |= self.poll_durations();
+        self.poll_page();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.poll_launches();
         self.poll_transcript();
         self.refresh |= self.outputs.poll();
@@ -1079,24 +1435,57 @@ impl TreeView for PlayerView {
             presenter.poll();
         }
         let expired = self.poll_timer();
+        if expired {
+            self.auto_skips_left = 0;
+        }
         let expanded = self.poll_series();
         let update = self.playback.as_ref().and_then(Playback::take_update);
         let updated = update.is_some() || expanded;
-        if let Some(attachments) = update {
-            self.list.remember_subtitles(attachments);
-        }
         if updated && let Some(playback) = &self.playback {
+            // Keep playlist overrides and history on the same playback snapshot.
             let state = playback.snapshot();
+            let mut changed_tracks = false;
+            if let Some(update) = update {
+                changed_tracks = update.audio_changed
+                    || update.angle_changed
+                    || update.captions_changed.contains(&true)
+                    || !update.attached.is_empty();
+                if update.feedback.is_some() {
+                    self.feedback = update.feedback;
+                }
+                self.list.remember_subtitles(update.attached);
+                if update.angle_changed {
+                    self.list.remember_angle(&state.tracks);
+                }
+                if update.geometry_changed {
+                    self.list.remember_picture(state.geometry);
+                }
+                if update.captions_changed.contains(&true) {
+                    self.list.remember_captions(&state, update.captions_changed);
+                }
+                if update.audio_changed {
+                    self.list.remember_audio(&state);
+                }
+            }
+            if let Some(duration) = state.duration {
+                self.list.observe_duration(duration);
+            }
             if (state.frame.is_some() || state.music())
-                && (self
-                    .checkpoint
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                && (changed_tracks
+                    || self
+                        .checkpoint
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
                     || matches!(state.state, State::Ended | State::Paused))
             {
                 self.remember(&state);
+                if changed_tracks && state.state != State::Failed {
+                    self.save_recent_tracks();
+                }
                 self.checkpoint = Some(std::time::Instant::now());
             }
-            if state.state == State::Ended {
+            if state.state == State::Failed {
+                self.skip_unreadable(&state);
+            } else if state.state == State::Ended {
                 if self.sleep.mode == sleep::Mode::End {
                     self.sleep = sleep::Timer::default();
                     self.hold_end = true;
@@ -1110,13 +1499,16 @@ impl TreeView for PlayerView {
         if self.pip.active() && (updated || self.refresh) {
             self.sync_pip();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.sync_media_session();
         std::mem::take(&mut self.refresh) || updated
     }
 
     fn complete_effect(&mut self, completion: EffectCompletion) {
-        if self.complete_pip(&completion) || self.complete_capture(&completion) {
+        if self.complete_copy(&completion)
+            || self.complete_pip(&completion)
+            || self.complete_capture(&completion)
+        {
             return;
         }
         let Some((_, picker)) = self.chooser.filter(|(id, _)| *id == completion.id) else {
@@ -1130,12 +1522,26 @@ impl TreeView for PlayerView {
             }
             EffectResult::DialogPaths(Some(paths)) => {
                 let mut files = paths.into_iter().map(PathBuf::from);
-                if picker == Picker::SaveList {
+                if picker == Picker::Locate {
                     if let Some(path) = files.next() {
+                        self.locate_file(path);
+                    }
+                } else if picker == Picker::ScreenshotFolder {
+                    if let Some(path) = files.next().filter(|p| p.is_absolute()) {
+                        self.set_screenshot_folder(Some(path));
+                    }
+                } else if picker == Picker::SaveList {
+                    if self.list.web.values().any(|entry| entry.audio.is_some()) {
+                        self.load_error=Some("M3U cannot store separate video and audio links. Remove split streams before exporting.".into());
+                    } else if let Some(path) = files.next() {
                         self.review_list(
                             self.list.snapshot(),
                             playlist::review::Operation::Export(path),
                         );
+                    }
+                } else if picker == Picker::Danmaku {
+                    if let Some(path) = files.next() {
+                        self.load_xml(path);
                     }
                 } else if picker == Picker::Audio {
                     if let (Some(playback), Some(file)) = (&self.playback, files.next()) {
@@ -1156,6 +1562,14 @@ impl TreeView for PlayerView {
             _ => {}
         }
     }
+}
+
+fn dropped_files(drops: &[plico::NativeDrop]) -> Vec<PathBuf> {
+    drops
+        .iter()
+        .flat_map(|drop| &drop.data)
+        .flat_map(local_paths)
+        .collect()
 }
 
 fn local_paths(data: &DropData) -> impl Iterator<Item = PathBuf> {

@@ -93,7 +93,7 @@ fn playlist_advances_once_and_stops_at_end() {
     }
 }
 
-fn wait(view: &mut PlayerView, ready: &mut dyn FnMut(&Snapshot) -> bool) {
+pub(super) fn wait(view: &mut PlayerView, ready: &mut dyn FnMut(&Snapshot) -> bool) {
     let start = std::time::Instant::now();
     loop {
         view.poll_updates();
@@ -108,6 +108,59 @@ fn wait(view: &mut PlayerView, ready: &mut dyn FnMut(&Snapshot) -> bool) {
             s.state,
             s.position,
             s.region
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+pub(super) fn copy_dialogue(view: &mut PlayerView, expected: Option<&str>) {
+    assert!(view.run_shortcut(shortcuts::Command::CopySubtitle, Duration::ZERO));
+    let Some(expected) = expected else {
+        assert!(view.take_effect().is_none());
+        return;
+    };
+    let request = view.take_effect().expect("subtitle clipboard request");
+    let EffectPayload::ClipboardWrite { text } = &request.payload else {
+        panic!("expected plain text")
+    };
+    assert_eq!(text, expected);
+    view.complete_effect(EffectCompletion {
+        id: request.id,
+        op: request.payload.op(),
+        result: EffectResult::Unit,
+    });
+}
+
+pub(super) fn copy_frame(view: &mut PlayerView, subtitles: bool) -> Vec<u8> {
+    let modifiers = if subtitles {
+        Modifiers::SHIFT
+    } else {
+        Modifiers::empty()
+    };
+    assert!(view.shortcut(
+        &KeyEvent::logical(plico::KeyPhase::Down, "y", modifiers),
+        Duration::ZERO
+    ));
+    let start = std::time::Instant::now();
+    loop {
+        view.poll_capture();
+        if let Some(req) = view.take_effect() {
+            let EffectPayload::ClipboardWriteContent(content) = &req.payload else {
+                panic!("expected clipboard effect")
+            };
+            view.complete_effect(EffectCompletion {
+                id: req.id,
+                op: req.payload.op(),
+                result: EffectResult::Unit,
+            });
+            let image = content.image.as_ref().unwrap();
+            assert_eq!(image.rgba.len(), (image.width * image.height * 4) as usize);
+            return image.rgba.clone();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            view.load_error
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -178,6 +231,15 @@ fn zoom_png_matches_paused_viewport() {
     let sample = (320 * 360 + 180) * 4;
     assert!(zoomed[sample + 1] > 200 && zoomed[sample] < 40);
     assert!(fit[sample] > 200 && fit[sample + 1] < 40);
+    // A pinch anchored at the top edge produces the same crop as the
+    // keyboard zoom followed by a half-height drag.
+    view.apply(Action::Navigate(Navigation {
+        target: Some(200),
+        anchor: [0., -0.5],
+        ..Default::default()
+    }));
+    wait(&mut view, &mut |s| s.geometry.zoom.percent() == 200);
+    assert_eq!(capture_png(&mut view, (360, 360)), zoomed);
     let end = view.playback.as_ref().unwrap().snapshot();
     assert_eq!(end.state, State::Paused);
     assert_eq!(end.position, position);
@@ -193,6 +255,13 @@ fn video_tools_loop_and_save_paused_frame() {
     wait(&mut view, &mut |s| s.frame.is_some());
     view.apply(Action::Toggle);
     wait(&mut view, &mut |s| s.state == State::Paused);
+    for digit in [5, 9, 1] {
+        let event = KeyEvent::logical(plico::KeyPhase::Down, digit.to_string(), Modifiers::empty());
+        assert!(view.shortcut(&event, Duration::ZERO));
+        wait(&mut view, &mut |s| {
+            s.state == State::Paused && s.position == Duration::from_millis(digit * 100)
+        });
+    }
     view.apply(Action::Tool(VideoTool::VideoSettings(VideoSettings {
         turns: 1,
         ..Default::default()
@@ -215,7 +284,9 @@ fn video_tools_loop_and_save_paused_frame() {
         view.playback.as_ref().unwrap().snapshot().position,
         paused.position
     );
+    let copied = copy_frame(&mut view, false);
     let rgba = capture_png(&mut view, (720, 960));
+    assert!(copied == rgba);
     let mid = (480 * 720 + 360) * 4;
     let rgb = &rgba[mid..mid + 3];
     assert!(rgb[0] > 25 && rgb[0].abs_diff(rgb[1]) < 5 && rgb[1].abs_diff(rgb[2]) < 5);
@@ -242,6 +313,27 @@ fn video_tools_loop_and_save_paused_frame() {
     view.apply(Action::Tool(VideoTool::Mark));
     wait(&mut view, &mut |s| {
         s.region == Loop::Off && s.state == State::Ended
+    });
+}
+
+#[test]
+#[ignore = "tools/test-music.sh supplies a private audio sink"]
+fn music_pause_on_open_loads_cover_without_advancing_audio() {
+    let dir = PathBuf::from(std::env::var_os("PLICO_TEST_MUSIC").unwrap());
+    let mut view = PlayerView::default();
+    view.settings.pause_on_open = true;
+    view.apply(Action::Open(vec![dir.join("song.mp3")]));
+    wait(&mut view, &mut |s| {
+        s.music() && s.audio.is_some() && s.tracks.cover.is_some()
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    let snapshot = view.playback.as_ref().unwrap().snapshot();
+    assert_eq!(snapshot.state, State::Paused);
+    assert!(!snapshot.wants_playback);
+    assert!(snapshot.position.is_zero());
+    view.apply(Action::SetPlaying(true));
+    wait(&mut view, &mut |s| {
+        s.state == State::Playing && s.position >= Duration::from_millis(100)
     });
 }
 
@@ -282,6 +374,16 @@ fn music_mixed_queue() {
     assert_eq!(song.tracks.artist.as_deref(), Some("Plico"));
     assert_eq!(song.tracks.album.as_deref(), Some("Field recordings"));
     assert_eq!(song.tracks.cover.as_ref().unwrap().dimensions(), [300, 300]);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let bytes = song.tracks.artwork.as_deref().unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        let mut rgba = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut rgba).unwrap();
+        assert_eq!(rgba, song.tracks.cover.as_ref().unwrap().pixels());
+    }
     view.apply(Action::Toggle);
     wait(&mut view, 0, &|s| s.state == State::Paused);
     let paused = view.playback.as_ref().unwrap().snapshot().position;
@@ -299,6 +401,13 @@ fn music_mixed_queue() {
     let unchanged = view.playback.as_ref().unwrap().snapshot();
     assert_eq!(unchanged.state, State::Paused);
     assert_eq!(unchanged.position, paused);
+    view.apply(Action::Edit(0, playlist::Edit::MoveTo(2)));
+    assert_eq!(view.list.current, 2);
+    let moved = view.playback.as_ref().unwrap().snapshot();
+    assert_eq!(moved.position, paused);
+    assert_eq!(moved.state, State::Paused);
+    view.apply(Action::Edit(2, playlist::Edit::MoveTo(0)));
+    assert_eq!(view.list.files, original);
     view.apply(Action::Edit(0, playlist::Edit::Down));
     assert_eq!(view.list.current, 1);
     assert_eq!(view.playback.as_ref().unwrap().snapshot().position, paused);
@@ -326,6 +435,8 @@ fn music_mixed_queue() {
     assert!(clip.primary.caption.is_none());
     let plain = wait(&mut view, 2, &|s| s.position > Duration::ZERO);
     assert!(plain.music() && plain.tracks.cover.is_none());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert!(clip.tracks.artwork.is_none() && plain.tracks.artwork.is_none());
     let ended = wait(&mut view, 2, &|s| s.state == State::Ended);
     assert_eq!(ended.position, Duration::from_secs(2));
     view.apply(Action::Toggle);
@@ -413,6 +524,21 @@ fn paused_subtitle_sync_dual_languages() {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+        if expected.iter().all(Option::is_some) {
+            let original = format!("{}\n字幕测试", expected[0].unwrap());
+            let dual = format!("{original}\n{}\n字幕测试", expected[1].unwrap());
+            copy_dialogue(&mut view, Some(&dual));
+            let clean = copy_frame(&mut view, false);
+            let both = copy_frame(&mut view, true);
+            view.visibility.toggle(Lane::Secondary);
+            copy_dialogue(&mut view, Some(&original));
+            let primary = copy_frame(&mut view, true);
+            assert!(both != primary && primary != clean && both != clean);
+            view.visibility.toggle(Lane::Primary);
+            copy_dialogue(&mut view, None);
+            assert!(copy_frame(&mut view, true) == clean);
+            view.visibility = Default::default();
+        }
     };
     let en = Some("English");
     let zh = Some("Chinese");
@@ -450,7 +576,7 @@ fn paused_subtitle_sync() {
                 if s.state == State::Paused
                     && s.frame.is_some()
                     && s.position == Duration::from_secs(at)
-                    && s.primary.delay_ms == ms
+                    && s.primary.timing.delay_ms == ms
                     && s.primary.track == index
                     && s.primary.caption.as_deref() == expected
                 {
@@ -460,7 +586,7 @@ fn paused_subtitle_sync() {
                     start.elapsed() < Duration::from_secs(4),
                     "at {:?}, delay {}, track {:?}, caption {:?}, error {:?}",
                     s.position,
-                    s.primary.delay_ms,
+                    s.primary.timing.delay_ms,
                     s.primary.track,
                     s.primary.caption,
                     s.error
@@ -524,13 +650,53 @@ fn paused_subtitle_sync() {
     assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
     view.apply(Action::Subtitle(crate::subtitles::Lane::Primary, Some(3)));
     wait(&mut view, 0, 2, Some(3), Some("Chinese\n字幕测试"));
-    let cycle = |view: &PlayerView| view.playback.as_ref().unwrap().cycle_subtitle();
-    cycle(&view);
+    let cycle = |view: &mut PlayerView, key| {
+        assert!(view.on_unhandled_key(
+            &KeyEvent::logical(plico::KeyPhase::Down, key, Modifiers::empty()),
+            Duration::ZERO
+        ));
+    };
+    cycle(&mut view, "s");
     wait(&mut view, 0, 2, None, None);
-    cycle(&view);
+    cycle(&mut view, "s");
     wait(&mut view, 0, 2, Some(0), first);
-    cycle(&view);
+    cycle(&mut view, "s");
     wait(&mut view, 0, 2, Some(2), Some("English\n字幕测试"));
+    // Two queued presses must skip the broken subtitle and the primary lane.
+    view.visibility.toggle(Lane::Secondary);
+    cycle(&mut view, "g");
+    cycle(&mut view, "g");
+    let started = std::time::Instant::now();
+    loop {
+        view.poll_updates();
+        let state = view.visible_snapshot().unwrap();
+        view.playback_feedback(Duration::ZERO, &state);
+        if state.secondary.track == Some(3)
+            && view
+                .notice
+                .as_ref()
+                .is_some_and(|(_, msg)| msg.ends_with(&state.tracks.subtitles[3].label))
+        {
+            assert!(
+                view.notice
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .starts_with("Secondary subtitles (hidden)")
+            );
+            assert!(state.secondary.caption.is_none());
+            assert_eq!(state.primary.track, Some(2));
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?} {:?}",
+            state.secondary.track,
+            view.notice
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    view.visibility.toggle(Lane::Secondary);
     view.settings.auto_subtitles = false;
     view.settings.seek_seconds = 10;
     view.open(
@@ -630,8 +796,18 @@ fn paused_audio_sync() {
             Duration::ZERO
         ));
     };
+    press(&mut view, "a");
+    press(&mut view, "a");
+    // The later delay command serves as a barrier for the two switches.
     press(&mut view, "k");
-    assert_eq!(wait(&mut view, &|s| s.audio_delay_ms == 50).position, at);
+    let switched = wait(&mut view, &|s| s.audio_delay_ms == 50);
+    assert_eq!(switched.position, at);
+    assert_eq!(switched.audio, initial.audio);
+    view.playback_feedback(Duration::ZERO, &switched);
+    assert_eq!(
+        view.notice.as_ref().unwrap().1,
+        format!("Audio · {}", initial.tracks.audio[0].label)
+    );
     view.apply(Action::Audio(Some(second)));
     view.apply(Action::Speed(Speed::DOUBLE));
     let target = Duration::from_millis(1500);
@@ -643,7 +819,7 @@ fn paused_audio_sync() {
         s.audio == Some(second) && s.speed == Speed::DOUBLE && s.position == target
     });
     assert_eq!(updated.audio_delay_ms, 50);
-    assert_eq!(updated.primary.delay_ms, 0);
+    assert_eq!(updated.primary.timing.delay_ms, 0);
     view.apply(Action::Audio(None));
     wait(&mut view, &|s| s.audio.is_none());
     view.apply(Action::Audio(initial.audio));
@@ -880,7 +1056,7 @@ fn repeat_preserves_audio_and_caption_timing() {
     let repeated = view.playback.as_ref().unwrap().snapshot();
     assert_eq!(repeated.audio, Some(second));
     assert_eq!(repeated.audio_delay_ms, 50);
-    assert_eq!(repeated.primary.delay_ms, 150);
+    assert_eq!(repeated.primary.timing.delay_ms, 150);
     assert_eq!(repeated.primary.caption.as_deref(), Some("First line"));
     assert!(repeated.error.is_none());
 }
@@ -968,4 +1144,237 @@ fn anamorphic_pal_frame_and_png_agree_after_manual_aspect_and_rotation() {
         });
         capture_png(&mut view, expected.into());
     }
+}
+
+#[test]
+#[ignore = "tools/test-video.sh supplies a non-square pixel test pattern"]
+fn anime4k_paused_png_tracks_the_selected_model() {
+    use crate::playback::{Anime4k, VideoSettings};
+    let mut view = PlayerView::default();
+    let path = PathBuf::from(std::env::var_os("PLICO_TEST_PAL").unwrap());
+    view.open(path, Some((Duration::ZERO, false)));
+    wait(&mut view, &mut |s| {
+        s.state == State::Paused && s.frame.is_some()
+    });
+    let original = capture_png(&mut view, (1024, 576));
+    let mut previous = Vec::new();
+    for anime4k in [
+        Anime4k::Light,
+        Anime4k::Balanced,
+        Anime4k::Quality,
+        Anime4k::Off,
+    ] {
+        let settings = VideoSettings {
+            anime4k,
+            ..Default::default()
+        };
+        view.apply(Action::Tool(VideoTool::VideoSettings(settings)));
+        wait(&mut view, &mut |s| {
+            s.state == State::Paused && s.geometry == settings
+        });
+        let state = view.playback.as_ref().unwrap().snapshot();
+        assert_eq!(state.position, Duration::ZERO);
+        if anime4k == Anime4k::Off {
+            assert!(capture_png(&mut view, (1024, 576)) == original);
+        } else {
+            let pixels = capture_png(&mut view, (2048, 1152));
+            assert!(
+                matches!(state.frame, Some(Picture::Bitmap(image)) if image.pixels() == pixels)
+            );
+            if !previous.is_empty() {
+                let changed = pixels
+                    .iter()
+                    .zip(&previous)
+                    .filter(|(a, b)| a.abs_diff(**b) > 2)
+                    .count();
+                assert!(changed > 1000, "only {changed} channel values changed");
+            }
+            previous = pixels;
+        }
+    }
+}
+
+#[test]
+#[ignore = "tools/test-music.sh generates reordered audio and subtitle streams"]
+fn queue_languages_follow_tags_across_episodes() {
+    use crate::language::Language;
+    let root = PathBuf::from(std::env::var_os("PLICO_TEST_MUSIC").unwrap());
+    let first = root.join("episode1.mkv");
+    let second = root.join("episode2.mkv");
+    let mut view = PlayerView::default();
+    view.list.replace(vec![first.clone(), second.clone()]);
+    view.settings.languages.audio = Language::English;
+    view.settings.languages.subtitles = None;
+    view.settings.after_file = settings::AfterFile::PauseNext;
+    view.open(first, Some((Duration::ZERO, false)));
+    wait(&mut view, &mut |s| {
+        s.state == State::Paused && s.audio == Some(1)
+    });
+    view.apply(Action::Audio(Some(2)));
+    view.apply(Action::Subtitle(Lane::Primary, Some(0)));
+    view.apply(Action::Subtitle(Lane::Secondary, Some(1)));
+    wait(&mut view, &mut |s| {
+        s.audio == Some(2) && s.primary.track == Some(0) && s.secondary.track == Some(1)
+    });
+    let state = view.playback.as_ref().unwrap().snapshot();
+    view.apply(Action::QueueLanguages(tracks::QueueLanguages::selected(
+        &state,
+    )));
+    view.advance_playlist(true);
+    wait(&mut view, &mut |s| {
+        s.state == State::Paused && s.frame.is_some()
+    });
+    let next = view.playback.as_ref().unwrap().snapshot();
+    assert_eq!(view.list.current, 1);
+    assert_eq!(next.audio, Some(1));
+    assert_eq!(next.primary.track, Some(1));
+    assert_eq!(next.secondary.track, Some(0));
+    assert_eq!(next.tracks.audio[0].language, Some(Language::Japanese));
+    assert_eq!(next.tracks.subtitles[1].language, Some(Language::Chinese));
+    assert_eq!(next.tracks.subtitles[0].language, Some(Language::English));
+    view.list.replace(vec![second.clone()]);
+    view.open(second, Some((Duration::ZERO, false)));
+    wait(&mut view, &mut |s| {
+        s.state == State::Paused && s.frame.is_some()
+    });
+    let reset = view.playback.as_ref().unwrap().snapshot();
+    assert_eq!(reset.audio, Some(2));
+    assert!(!reset.has_subtitles());
+}
+
+#[test]
+#[ignore = "tools/test-fields.sh supplies a top-field-first recording"]
+fn deinterlace_fields_paused_export() {
+    use crate::playback::{Deinterlace, VideoSettings};
+    let path = PathBuf::from(std::env::var_os("PLICO_TEST_FIELDS").unwrap()).join("tff.mkv");
+    let mut view = PlayerView::default();
+    view.open(path, Some((Duration::ZERO, false)));
+    wait(&mut view, &mut |s| {
+        s.state == State::Paused && s.frame.is_some()
+    });
+    let initial = view.playback.as_ref().unwrap().snapshot();
+    for (deinterlace, expected) in [
+        (Deinterlace::Off, [false, true]),
+        (Deinterlace::Bottom, [true, true]),
+        (Deinterlace::Auto, [false, false]),
+    ] {
+        view.apply(Action::Tool(VideoTool::VideoSettings(VideoSettings {
+            deinterlace,
+            ..Default::default()
+        })));
+        let rows = |pixels: &[u8]| [120, 121].map(|y| pixels[(320 * y + 160) * 4] > 128);
+        wait(&mut view, &mut |s| {
+            s.geometry.deinterlace == deinterlace
+                && matches!(&s.frame,Some(Picture::Bitmap(image)) if rows(image.pixels()) == expected)
+        });
+        assert_eq!(rows(&capture_png(&mut view, (320, 240))), expected);
+        let snapshot = view.playback.as_ref().unwrap().snapshot();
+        assert_eq!(snapshot.state, State::Paused);
+        assert_eq!(snapshot.position, initial.position);
+    }
+}
+
+#[test]
+#[ignore = "run tools/test-tracks.sh"]
+fn media_tracks_search_chapters_while_paused() {
+    use plico_tree::{Size, TreeTester};
+    let path = PathBuf::from(std::env::var_os("PLICO_TEST_TRACKS").unwrap());
+    let mut view = PlayerView::default();
+    view.open(path, Some((Duration::from_secs(2), false)));
+    wait(&mut view, &mut |s| {
+        s.frame.is_some() && s.state == State::Paused
+    });
+    let primary = if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CONTROL
+    };
+    assert!(view.on_unhandled_key(
+        &KeyEvent::logical(plico::KeyPhase::Down, "g", primary),
+        Duration::ZERO
+    ));
+    let mut app = TreeTester::with_viewport(view, Size::new(1000., 650.));
+    app.frame();
+    assert!(app.has_text("Current   1"));
+    app.type_text("mai");
+    app.press_key("Enter");
+    wait(app.view_mut(), &mut |s| {
+        s.position == Duration::from_secs(5) && s.state == State::Paused
+    });
+    app.source.request_rebuild();
+    app.frame();
+    assert!(app.has_text("Current   2"));
+    app.click("Loop chapter");
+    wait(app.view_mut(), &mut |s| {
+        s.state == State::Paused
+            && s.region
+                == crate::playback::Loop::Range(Duration::from_secs(5), Duration::from_secs(16))
+    });
+    app.source.request_rebuild();
+    app.frame();
+    app.click("Clear chapter loop");
+    wait(app.view_mut(), &mut |s| {
+        s.region == crate::playback::Loop::Off
+    });
+    app.click("Search chapters");
+    app.press_key("Escape");
+    app.click("Intro");
+    wait(app.view_mut(), &mut |s| {
+        s.position.is_zero() && s.state == State::Paused
+    });
+}
+
+#[test]
+#[ignore = "run tools/test-tracks.sh"]
+fn media_tracks_seek_history_keeps_pause_and_skips_automatic_seeks() {
+    let path = PathBuf::from(std::env::var_os("PLICO_TEST_TRACKS").unwrap());
+    let mut view = PlayerView::default();
+    let s = Duration::from_secs;
+    let open = |v: &mut PlayerView| {
+        v.open(path.clone(), Some((s(2), false)));
+        wait(v, &mut |state| {
+            state.frame.is_some() && state.state == State::Paused && state.position == s(2)
+        });
+        assert_eq!(v.visible_snapshot().unwrap().seek_targets, [None, None]);
+    };
+    let press = |v: &mut PlayerView, key| {
+        assert!(v.on_unhandled_key(
+            &KeyEvent::logical(plico::KeyPhase::Down, key, Modifiers::ALT),
+            Duration::ZERO
+        ))
+    };
+    let at = |v: &mut PlayerView, pos, back: Option<u64>, forward: Option<u64>| {
+        wait(v, &mut |state| {
+            state.state == State::Paused
+                && state.position == s(pos)
+                && state.seek_targets == [back.map(s), forward.map(s)]
+        })
+    };
+    open(&mut view);
+    for position in [s(5), s(9)] {
+        view.apply(Action::Seek {
+            position,
+            now: Duration::ZERO,
+        });
+    }
+    at(&mut view, 9, Some(5), None);
+    press(&mut view, "ArrowLeft");
+    press(&mut view, "ArrowLeft");
+    at(&mut view, 2, None, Some(5));
+    press(&mut view, "ArrowRight");
+    at(&mut view, 5, Some(2), Some(9));
+    view.apply(Action::Tool(VideoTool::LoopRange(s(3), s(6))));
+    at(&mut view, 3, Some(2), Some(9));
+    view.apply(Action::Seek {
+        position: s(8),
+        now: Duration::ZERO,
+    });
+    at(&mut view, 8, Some(3), None);
+    assert_eq!(
+        view.visible_snapshot().unwrap().region,
+        crate::playback::Loop::Off
+    );
+    press(&mut view, "ArrowLeft");
+    at(&mut view, 3, Some(2), Some(8));
+    open(&mut view);
 }

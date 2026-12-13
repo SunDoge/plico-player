@@ -8,12 +8,20 @@ mod sys;
 #[path = "src/ffmpeg/sys.rs"]
 mod av;
 
+#[path = "build/anime4k.rs"]
+mod anime4k;
+
 fn main() {
     // Keep native libraries local to the player instead of changing the loader
     // path for cargo, rustc and every command in the activated environment.
     println!("cargo:rerun-if-env-changed=PLAYER_LIB_DIR");
     if let Ok(dir) = std::env::var("PLAYER_LIB_DIR") {
-        for path in std::env::split_paths(&dir) {
+        // Linux RUNPATH only applies to direct dependencies. The development
+        // SDK also needs libplacebo -> libshaderc. Packaging rewrites each ELF.
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") && !dir.is_empty() {
+            println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
+        }
+        for path in std::env::split_paths(&dir).filter(|path| !path.as_os_str().is_empty()) {
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", path.display());
         }
     }
@@ -59,6 +67,7 @@ fn main() {
         println!("cargo:rerun-if-changed=native/{source}");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        anime4k::generate();
         let vulkan =
             pkg_config::probe_library("vulkan").expect("Install the Vulkan development package");
         build.includes(vulkan.include_paths).file("native/vulkan.c");

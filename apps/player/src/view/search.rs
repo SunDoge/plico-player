@@ -14,14 +14,25 @@ pub(super) fn cursor(
         |index, _| {
             let last = count - 1;
             *index = if changed { 0 } else { (*index).min(last) };
-            *index = match navigation {
-                Some(InputNavigation::Next) => (*index + 1).min(last),
-                Some(InputNavigation::Previous) => index.saturating_sub(1),
-                Some(InputNavigation::PageDown) => (*index + 8).min(last),
-                Some(InputNavigation::PageUp) => index.saturating_sub(8),
-                _ => return (*index, false),
-            };
-            (*index, true)
+            let result = navigate(*index, count, navigation);
+            *index = result.0;
+            result
         },
     )
+}
+
+pub(super) fn navigate(
+    index: usize,
+    count: usize,
+    navigation: Option<InputNavigation>,
+) -> (usize, bool) {
+    let last = count - 1;
+    let next = match navigation {
+        Some(InputNavigation::Next) => (index + 1).min(last),
+        Some(InputNavigation::Previous) => index.saturating_sub(1),
+        Some(InputNavigation::PageDown) => (index + 8).min(last),
+        Some(InputNavigation::PageUp) => index.saturating_sub(8),
+        _ => return (index, false),
+    };
+    (next, true)
 }
