@@ -184,7 +184,9 @@ Unsupported formats use software decoding. The renderer maps the decoded
 CVPixelBuffer for reading and uploads its planes to libplacebo via MoltenVK.
 The final RGBA image still takes a round trip through CPU memory.
 Vulkan Video decoding and shared textures are currently available on Linux.
-CI packages the debug Mac binary, checks its signature and dynamic links,
+Pushes and pull requests run Linux CI only. To run macOS CI, select
+**Actions → CI → Run workflow** on GitHub and choose a branch.
+The manual run packages the debug Mac binary, checks its signature and dynamic links,
 and runs tests that do not require a GPU.
 Run `bash tools/test-video.sh` on a Mac with Metal and a system FFmpeg CLI
 to check VideoToolbox H.264 output, frame colors, orientation, seeking and PNGs.
