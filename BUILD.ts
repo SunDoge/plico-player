@@ -1,5 +1,7 @@
+import { archive, deb } from "anvix/package";
+
 // Anvix and Bazel share the verified archives and native recipes, not outputs.
-if (__host.os !== "linux" || !["x86_64", "aarch64"].includes(__host.arch)) {
+if (__target || __host.os !== "linux" || !["x86_64", "aarch64"].includes(__host.arch)) {
   throw Error("The Anvix player build supports Linux x86_64 and aarch64");
 }
 const intel = __host.arch === "x86_64";
@@ -9,14 +11,14 @@ const media = "third_party/media";
 const common = media + "/env.sh";
 
 function fetchPin(name:string) {
-  return genrule({
+  return genRule({
     name:"fetch." + name, tool:"bun", srcs:[helper,"MODULE.bazel"],
     args:[helper,"fetch",name,"{out}"], out:name,
   });
 }
 
 function sdk(name:string, inputs:readonly (string|Artifact)[]) {
-  return genrule({
+  return genRule({
     name:"sdk." + name, tool:"bun",
     // Only the installed SDK affects consumers. Ignore logs and staging metadata.
     publish: name === "tools" ? ["bin","python"] :
@@ -51,23 +53,55 @@ const env = {
   LD_LIBRARY_PATH:dirs.join(":"),
   CARGO_TARGET_DIR:".anvix/cargo",
 };
-const manifest = genrule({
+const manifest = genRule({
   name:"media", tool:"bun", srcs:[helper], env,
   args:[helper,"manifest","media","{out}",...libraries], out:"media.json",
 });
 const deps = [...libraries,manifest];
-cargo_binary({name:"player",package:"plico-player",locked:true,deps,env});
-cargo_test({name:"check",package:"plico-player",locked:true,deps,env});
-command_run({name:"cargo",tool:"cargo",deps,env,args:[]});
+const player = cargoBinary({name:"player",package:"plico-player",locked:true,deps,env});
+cargoTest({name:"check",package:"plico-player",locked:true,deps,env});
+commandRun({name:"cargo",tool:"cargo",deps,env,args:[]});
 
 // Reuse the platform packaging and runtime dependency checks verbatim.
-const patchelf = genrule({
+const patchelf = genRule({
   name:"sdk.patchelf", tool:"tar",
   args:["xf",fetchPin(intel ? "patchelf_x86" : "patchelf_arm"),"-C","{dir}","./bin/patchelf"],
   out:"bin/patchelf",
 });
-command_run({
-  name:"package",tool:"python3",deps,
-  env:{...env,PLICO_PLAYER_DIST_DIR:".anvix/dist"},
-  args:["tools/package-linux.py",patchelf,assSrc,ffmpegSrc,dav1dSrc,placeboSrc,vulkan,float],
+// Share the relocated tree between the portable archive and the Debian package.
+const version = "0.1.0";
+const base = `plico-player-${version}-linux-${__host.arch}`;
+const tree = genRule({
+  name: "stage",
+  tool: "python3",
+  deps: libraries,
+  env,
+  srcs: [
+    "tools/package-linux.py", "tools/player_package.py", "apps/player/Cargo.toml",
+    "apps/player/linux/desktop.py", "apps/player/linux/plico-player.svg",
+    "apps/player/shaders/anime4k/LICENSE", "LICENSE", "README.md", "MODULE.bazel", "Cargo.lock",
+  ],
+  args: [
+    "tools/package-linux.py", "--stage", "{out}", version, player, patchelf,
+    assSrc, ffmpegSrc, dav1dSrc, placeboSrc, vulkan, float,
+  ],
+  out: "stage/.ready",
+});
+const portable = archive({
+  name: "archive", tree, prefix: base, format: "tar.xz", out: base + ".tar.xz",
+});
+deb({
+  name: "deb", tree, treePrefix: "opt/plico-player", out: base + ".deb",
+  package: "plico-player", version, maintainer: "Plico Player contributors",
+  description: "Plico desktop media player",
+  files: { "usr/share/applications/plico-player.desktop": "apps/player/linux/plico-player.desktop" },
+  depends: [
+    "libasound2t64", "libatomic1", "libc6", "libfontconfig1", "libfreetype6", "libfribidi0",
+    "libharfbuzz0b", "liblcms2-2", "libpango-1.0-0", "libpangocairo-1.0-0", "libssl3t64",
+    "libstdc++6", "libunibreak6", "libunwind8", "libvulkan1", "libx11-6", "zlib1g",
+  ],
+});
+commandRun({
+  name: "package", tool: "install",
+  args: ["-m", "644", "-Dt", ".anvix/dist", portable, "{dep:0}.sha256"],
 });

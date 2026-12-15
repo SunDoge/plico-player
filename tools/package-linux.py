@@ -96,22 +96,34 @@ def verify(exe, bundled):
     )
 
 
+def prepare(binary, root, patchelf, archives):
+    sdk = {p.parent.name: p for p in map(Path, os.environ["PLAYER_LIB_DIR"].split(":"))}
+    exe, bundled = stage(binary, root, sdk, patchelf)
+    for asset in ("desktop.py", "plico-player.svg"):
+        shutil.copyfile(Path("apps/player/linux") / asset, root / asset)
+    verify(exe, bundled)
+    notices(root, bundled, archives, sdk)
+    return bundled
+
+
 def main():
     if sys.platform != "linux":
         raise SystemExit("The portable archive currently targets native Linux builds")
-    binary = build()
     manifest = tomllib.loads(Path("apps/player/Cargo.toml").read_text())
+    if sys.argv[1:2] == ["--stage"]:
+        _, _, marker, version, binary, patchelf, *archives = sys.argv
+        if manifest["package"]["version"] != version:
+            raise SystemExit("Update the package version in BUILD.ts")
+        prepare(Path(binary), Path(marker).parent, patchelf, archives)
+        Path(marker).touch()
+        return
+    binary = build()
     name = f"plico-player-{manifest['package']['version']}-linux-{platform.machine()}"
     dist = Path(os.environ.get("PLICO_PLAYER_DIST_DIR", "target/dist")).resolve()
     dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dist, prefix="stage ") as tmp:
         root = Path(tmp) / name
-        sdk = {p.parent.name: p for p in map(Path, os.environ["PLAYER_LIB_DIR"].split(":"))}
-        exe, bundled = stage(binary, root, sdk, sys.argv[1])
-        for asset in ("desktop.py", "plico-player.svg"):
-            shutil.copyfile(Path("apps/player/linux") / asset, root / asset)
-        verify(exe, bundled)
-        notices(root, bundled, sys.argv[2:], sdk)
+        bundled = prepare(binary, root, sys.argv[1], sys.argv[2:])
         archive = Path(tmp) / f"{name}.tar.xz"
         subprocess.run(
             [

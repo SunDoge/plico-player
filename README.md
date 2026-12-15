@@ -42,14 +42,15 @@ After changing a system toolchain or system library in place, use
 
 Anvix can build the player alongside Bazel on x86_64 or aarch64. Install the
 Linux host dependencies listed above, Bun and curl. Use an Anvix build with
-Cargo environment expansion, `genrule.publish`, `command_run` and `__host`.
-From this repository, you can install a local copy of the CLI and its
-TypeScript compiler once.
+the built-in `anvix/package` module. Install `xz` for the portable archive and
+`dpkg-deb` for the Debian package.
+Check `anvix package --help` first. If mise selects an older release, put
+your locally built CLI first on PATH in the current shell. The CLI includes
+the TypeScript compiler.
 
 ```sh
-mkdir -p .anvix
-/path/to/anvix/anvix bundle .anvix/bin
-export PATH="$PWD/.anvix/bin:$PATH"
+export PATH="/path/to/anvix/target/release:$PATH"
+anvix package --help
 ```
 
 Run the following commands from the player repository root:
@@ -63,7 +64,8 @@ anvix daemon stop                    # optional, stops the workspace worker
 anvix run --debug :player -- "/path/to/video.mp4"
 anvix test --debug :check
 anvix run :cargo -- test --locked --workspace
-anvix run :package                   # Linux release archive in .anvix/dist
+anvix package :archive :deb --out-dir .anvix/dist
+(cd .anvix/dist && sha256sum -c *.sha256)
 bash tools/test-package.sh .anvix/dist/*.tar.xz
 ```
 
@@ -82,9 +84,16 @@ the same SDK path when the published files and permissions stay identical.
 Enabling this for the first time can cause a one-time rebuild.
 `:player` builds the actual executable. Use `--debug` for the Cargo dev
 profile or omit it for release. The `:cargo` launcher forwards arguments
-directly to Cargo with the SDK environment. Both build systems use the same
-Linux packaging and relocation checks. The existing Bazel archive stays in
-target/dist. Use Bazel for macOS or the Vulkan-disabled configuration.
+directly to Cargo with the SDK environment.
+
+The `:stage` target consumes the built player and prepares the private media
+libraries, runtime paths and notices once. Both build systems run the same
+relocation checks. Anvix packages that tree as a portable tar.xz or a Debian
+13 package under `/opt/plico-player` with an Open With entry. Use
+`anvix run :package` for the original archive-only shortcut. Update the
+version in BUILD.ts when bumping apps/player/Cargo.toml. A mismatch fails
+staging. The Debian package targets the build host's architecture.
+The existing Bazel archive stays in target/dist. Use Bazel for macOS or the Vulkan-disabled configuration.
 
 ## Workspace layout
 

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Plico Player
+GenericName=Media Player
+GenericName[zh_CN]=媒体播放器
+Exec=/opt/plico-player/bin/plico-player --reuse %F
+Icon=/opt/plico-player/plico-player.svg
+Terminal=false
+StartupWMClass=plico-player
+Categories=AudioVideo;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;audio/mpeg;audio/flac;
