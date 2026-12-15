@@ -95,62 +95,66 @@ pub(super) fn panel(ui: &mut Ui<'_>, state: &Snapshot, width: f32) -> Option<Act
                 action = Some(seek(index(cursor), ui.now()));
             }
             let reveal = (reset || moved).then_some(cursor);
-            virtual_list_fill(ui, count, 58., reveal, |ui, row_index| {
-                let i = index(row_index);
-                let chapter = &chapters[i];
-                let active = current == Some(i);
-                row()
-                    .key(i)
-                    .size_full()
-                    .padding(sidebar::FOCUS_SPACE)
-                    .align(Align::Center)
-                    .gap(6.)
-                    .show(ui, |ui| {
-                        let mut item = button_base(&chapter.title)
-                            .ghost()
-                            .width(0.)
-                            .min_width(0.)
-                            .grow(1.)
-                            .height_full()
-                            .radius(8.)
-                            .tooltip(chapter.title.as_str())
-                            .disabled(!state.seekable);
-                        if active {
-                            item = item.background(Color::ControlPressed);
-                        }
-                        if input.focused && cursor == row_index {
-                            item = item.border(1., Color::Focus);
-                        }
-                        if item
-                            .show_children(ui, |ui| {
-                                column().width_full().gap(2.).show(ui, |ui| {
-                                    fmt!(
-                                        "{}   {}",
-                                        if active { "Current" } else { "Chapter" },
-                                        i + 1
-                                    )
-                                    .font_size(12.)
-                                    .color(Color::Muted)
-                                    .show(ui);
-                                    fmt!("{}   {}", clock_text(chapter.start), chapter.title)
-                                        .ellipsis(true)
+            each(0..count)
+                .item_height(58.)
+                .standalone()
+                .reveal(reveal)
+                .show(ui, |ui, row_index| {
+                    let i = index(row_index);
+                    let chapter = &chapters[i];
+                    let active = current == Some(i);
+                    row()
+                        .key(i)
+                        .size_full()
+                        .padding(sidebar::FOCUS_SPACE)
+                        .align(Align::Center)
+                        .gap(6.)
+                        .show(ui, |ui| {
+                            let mut item = button_base(&chapter.title)
+                                .ghost()
+                                .width(0.)
+                                .min_width(0.)
+                                .grow(1.)
+                                .height_full()
+                                .radius(8.)
+                                .tooltip(chapter.title.as_str())
+                                .disabled(!state.seekable);
+                            if active {
+                                item = item.background(Color::ControlPressed);
+                            }
+                            if input.focused && cursor == row_index {
+                                item = item.border(1., Color::Focus);
+                            }
+                            if item
+                                .show_children(ui, |ui| {
+                                    column().width_full().gap(2.).show(ui, |ui| {
+                                        fmt!(
+                                            "{}   {}",
+                                            if active { "Current" } else { "Chapter" },
+                                            i + 1
+                                        )
+                                        .font_size(12.)
+                                        .color(Color::Muted)
                                         .show(ui);
-                                });
-                            })
-                            .clicked()
-                        {
-                            action = Some(seek(i, ui.now()));
-                        }
-                        let range = state.tracks.chapter_range(i, state.duration);
-                        if let Some(clicked) = controls::loop_button(
-                            ui,
-                            controls::loop_tool(state, range),
-                            ["Loop chapter", "Clear chapter loop"],
-                        ) {
-                            action = Some(clicked);
-                        }
-                    });
-            });
+                                        fmt!("{}   {}", clock_text(chapter.start), chapter.title)
+                                            .ellipsis(true)
+                                            .show(ui);
+                                    });
+                                })
+                                .clicked()
+                            {
+                                action = Some(seek(i, ui.now()));
+                            }
+                            let range = state.tracks.chapter_range(i, state.duration);
+                            if let Some(clicked) = controls::loop_button(
+                                ui,
+                                controls::loop_tool(state, range),
+                                ["Loop chapter", "Clear chapter loop"],
+                            ) {
+                                action = Some(clicked);
+                            }
+                        });
+                });
         });
     });
     action

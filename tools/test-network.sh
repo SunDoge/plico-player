@@ -19,7 +19,7 @@ ffmpeg -loglevel error -i "$PLICO_TEST_STREAM" -i "$work/web.srt" \
 export PLICO_TEST_WEB_PREVIEW="$work/preview.mp4"
 ffmpeg -loglevel error -i "$work/stream.m3u8" -c copy -movflags +faststart "$PLICO_TEST_WEB_PREVIEW"
 # Bound simultaneous headless Vulkan devices on software renderers.
-bazel run //:check -- network_playback -- --ignored --nocapture --test-threads=2
+anvix run :test -- network_playback -- --ignored --nocapture --test-threads=2
 if command -v yt-dlp >/dev/null; then
-    NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 bazel run //:check -- web_page_ -- --ignored --nocapture
+    NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 anvix run :test -- web_page_ -- --ignored --nocapture
 fi

@@ -64,14 +64,18 @@ pub(super) fn panel(
                     action = Some(Action::OpenRecent(rows[selected].0.clone()));
                 }
                 let reveal = (changed || moved).then_some(selected);
-                virtual_list_fill(ui, rows.len(), 62., reveal, |ui, i| {
-                    let (path, resume, duration) = rows[i];
-                    if let Some(change) =
-                        entry(ui, path, *resume, *duration, input.focused && selected == i)
-                    {
-                        action = Some(change);
-                    }
-                });
+                each(0..rows.len())
+                    .item_height(62.)
+                    .standalone()
+                    .reveal(reveal)
+                    .show(ui, |ui, i| {
+                        let (path, resume, duration) = rows[i];
+                        if let Some(change) =
+                            entry(ui, path, *resume, *duration, input.focused && selected == i)
+                        {
+                            action = Some(change);
+                        }
+                    });
             });
         }
     });

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-runner=(bazel run //:check --)
+runner=(anvix run :test --)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export PLICO_TEST_VIDEO="$work/alternating.mp4"

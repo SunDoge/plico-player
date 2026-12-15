@@ -2,7 +2,7 @@
 # Compare both control materials over the same 120 Hz source in a private X11 session.
 set -euo pipefail
 if [[ ${1:-} != --session ]]; then
-    bazel run //:cargo -- build --locked --release --features profiling
+    anvix run :cargo -- build --locked --release --features profiling
     report=$(mktemp)
     trap 'rm -f "$report"' EXIT
     timeout 75 xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash "$0" --session "$report" >&2
@@ -30,7 +30,7 @@ for glass in false true; do
     mkdir -p "$PLICO_TEST_APP_DATA_ROOT/data"
     printf '{"playback-v1":{"glass_controls":%s}}\n' "$glass" >"$PLICO_TEST_APP_DATA_ROOT/data/preferences.json"
     PLICO_TRACE_FILE="$work/$glass.json" PLICO_TRACE_FILTER=plico::perf::frame=trace \
-        PLICO_GPU_TIMER=1 RUST_LOG=warn "${CARGO_TARGET_DIR:-target}/release/plico-player" "$work/bench.mp4" 2>"$work/$glass.log" &
+        PLICO_GPU_TIMER=1 RUST_LOG=warn ".anvix/cargo/release/plico-player" "$work/bench.mp4" 2>"$work/$glass.log" &
     pid=$!
     main=$(timeout 8 xdotool search --sync --onlyvisible --pid "$pid" | head -1)
     xdotool windowactivate --sync "$main" key f sleep 1

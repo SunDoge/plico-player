@@ -39,26 +39,35 @@ jobs:
         run: |
           brew install pkgconf zstd molten-vk vulkan-loader vulkan-headers freetype harfbuzz fribidi libunibreak
           echo "VK_ADD_DRIVER_FILES=$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json" >> "$GITHUB_ENV"
-      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      - run: anvix check
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          bazelisk-cache: true
-          repository-cache: true
-          disk-cache: true
-          cache-version: native-v1-${{ runner.arch }}
+          path: |
+            .anvix/cache
+            .anvix/completions-v2
+          key: anvix-sdk-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'BUILD.ts', 'MODULE.bazel', 'rules/sdk.ts', 'third_party/media/*.sh') }}
       - name: Build native media libraries
-        run: bazel build //:media
+        run: anvix build :media
       - name: Check generated native bindings
         if: runner.os == 'Linux'
         run: |
           cargo fmt --manifest-path xtask/Cargo.toml --check
-          bazel run //:cargo -- xtask bindings
+          anvix run :cargo -- xtask bindings
           git diff --exit-code -- apps/player/src/ass/sys.rs apps/player/src/placebo/sys.rs apps/player/src/ffmpeg/sys.rs
       - name: Lint player
         if: runner.os == 'Linux'
-        run: bazel run //:cargo -- clippy --locked --workspace --all-targets --no-deps -- -D warnings
+        run: anvix run :cargo -- clippy --locked --workspace --all-targets --no-deps -- -D warnings
       - name: Check the Metal bridge and link the native player
         if: runner.os == 'macOS'
         run: |
           test -r "$VK_ADD_DRIVER_FILES"
-          bazel run //:package -- --debug
-      - run: bazel run //:check
+          bash tools/test-macos-package.sh
+          anvix package --debug :archive --out-dir .anvix/dist
+          cd .anvix/dist
+          shasum -a 256 -c *.zip.sha256
+          ditto -x -k ./*.zip "$RUNNER_TEMP/player"
+          app="$RUNNER_TEMP/player/Plico Player.app"
+          codesign --verify --deep --strict "$app"
+          env -i HOME="$HOME" PATH=/usr/bin:/bin "$app/Contents/MacOS/plico-player" --help
+      - run: anvix test --debug :check

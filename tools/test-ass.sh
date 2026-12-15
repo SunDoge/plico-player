@@ -46,16 +46,16 @@ if [[ $(uname -s) == Linux ]] && command -v fc-match >/dev/null; then
     ffmpeg -loglevel error -i "$work/embedded.mkv" -map 0 -c copy \
         -attach "$work/local/Fonts/sidecar.ttf" -metadata:s:t:0 mimetype=application/x-truetype-font "$work/attached.mkv"
     printf '<fontconfig></fontconfig>\n' >"$work/empty.conf"
-    FONTCONFIG_FILE="$work/empty.conf" bazel run //:check -- isolated_movie_fonts -- --ignored
+    FONTCONFIG_FILE="$work/empty.conf" anvix run :test -- isolated_movie_fonts -- --ignored
 fi
-bazel run //:check -- styled_subtitles -- --ignored --nocapture
+anvix run :test -- styled_subtitles -- --ignored --nocapture
 cp "$work/styled.mp4" "$work/plain.mp4"
 printf '1\n00:00:01,000 --> 00:00:04,000\nA plain caption\nLine two\n' >"$work/plain.srt"
-PLICO_TEST_EXPORT="$work" bazel run //:check -- export_visible_subtitles -- --ignored --nocapture
+PLICO_TEST_EXPORT="$work" anvix run :test -- export_visible_subtitles -- --ignored --nocapture
 ffmpeg -loglevel error -i "$work/plain.mp4" -i "$work/plain.srt" \
     -map 0:v -map 1:s -c copy "$work/dual.mkv"
 printf '1\n00:00:01,500 --> 00:00:06,000\nTranslation\n' >"$work/translation.srt"
-bazel run //:check -- dual_subtitles -- --ignored --nocapture
+anvix run :test -- dual_subtitles -- --ignored --nocapture
 cat >"$work/long.srt" <<'SRT'
 1
 00:00:01,000 --> 00:00:45,000
@@ -71,4 +71,4 @@ Speech
 SRT
 ffmpeg -loglevel error -i "$work/sign.mp4" -i "$work/long.srt" \
     -map 0:v -map 1:s -max_interleave_delta 0 -c copy "$work/long.mkv"
-bazel run //:check -- embedded_text_seeks -- --ignored --nocapture
+anvix run :test -- embedded_text_seeks -- --ignored --nocapture

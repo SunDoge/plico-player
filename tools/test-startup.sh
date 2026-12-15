@@ -8,5 +8,5 @@ export PLICO_TEST_VIDEO="$work/clip.mp4"
 ffmpeg -loglevel error -f lavfi -i color=0x283a58:s=640x360:d=1 \
     -c:v libx264 -preset ultrafast "$PLICO_TEST_VIDEO"
 for case in software_startup_costs video_startup_costs; do
-    bazel run //:check -- "$case" -- --ignored --nocapture
+    anvix run :test -- "$case" -- --ignored --nocapture
 done

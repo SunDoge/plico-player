@@ -75,5 +75,5 @@ PY
 ffmpeg -loglevel error -copyts -i "$work/sidecar.mp4" -i "$work/sidecar.sup" \
     -itsoffset 5 -i "$work/sidecar.sup" -map 0:v -map 1:s -map 2:s \
     -max_interleave_delta 0 -c copy "$work/languages.mkv"
-bazel run //:check -- pgs_subtitles -- --ignored --nocapture
-PLICO_TEST_EXPORT="$work" bazel run //:check -- export_visible_subtitles -- --ignored --nocapture
+anvix run :test -- pgs_subtitles -- --ignored --nocapture
+PLICO_TEST_EXPORT="$work" anvix run :test -- export_visible_subtitles -- --ignored --nocapture

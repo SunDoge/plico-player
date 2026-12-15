@@ -7,53 +7,37 @@ the audio callback's predicted presentation time while audio is available.
 The worker resamples to the device rate and keeps up to 1/6 second queued.
 Muting consumes samples without seeking or restarting the decoder.
 
-## Build with Bazel
+## Build with Anvix
 
-Install Bazelisk as `bazel`, stable Rust, a C/C++ toolchain, Python 3.11+,
-make, pkg-config, unzip, tar, xz and zstd. On Linux install development
-packages for Vulkan, OpenSSL, zlib, FreeType, FriBidi, HarfBuzz, libunibreak,
-Fontconfig and the Plico desktop dependencies (ALSA, Pango, Wayland and X11).
-See the CI workflow for the Ubuntu package list. Use a Vulkan driver for playback.
-For macOS see the platform setup below. Run from the repository root.
+Use a native Linux or macOS host (x86_64 or arm64). Install mise, stable Rust,
+a C/C++ toolchain, Python 3.11+, make, pkg-config, curl, unzip, tar, xz and zstd.
+On Linux install development packages for Vulkan, OpenSSL, zlib, FreeType,
+FriBidi, HarfBuzz, libunibreak, Fontconfig, ALSA, Pango, Wayland and X11.
+See the CI workflow for Ubuntu packages. Packaging also requires dpkg-deb.
+On macOS follow the Homebrew setup below before building.
 
 ```sh
-bazel build //:media
-bazel run //:player -- "/path/to/video.mp4"
-bazel run //:check
+mise install
+anvix run --debug :player -- "/path/to/video.mp4"
+anvix test --debug :check
+mise run package
 ```
 
-The first command is optional. Both launchers depend on the native SDK.
-Bazel builds FFmpeg 7.1.5 with a restricted protocol and filter list, static
+The packaging task builds a release and checks SHA-256 files in `.anvix/dist`.
+Linux produces a portable tar.xz and a Debian 13 package. macOS produces a ZIP
+containing an ad-hoc signed app with its private libraries and MoltenVK.
+
+Anvix builds FFmpeg 7.1.5 with a restricted protocol and filter list, static
 dav1d 1.5.1 for AV1, Vulkan-only libplacebo 7.387 and shared libass 0.17.4
 with Fontconfig on Linux or Core Text on macOS. FFmpeg uses OpenSSL on
-Linux and Secure Transport on macOS. To disable Linux Vulkan decoding
-while keeping GPU rendering use `bazel run --define=vulkan=off //:player -- FILE`.
+Linux and Secure Transport on macOS.
 
-Bazel downloads checksum-pinned Ninja and patchelf release binaries, the
-Meson and Jinja Python sources and conda-forge binary archives for NASM
-(x86 only), shaderc, glslang and SPIRV-Tools. No environment activation
-or dependency solver is required. Bazel caches each native target separately.
-CI also persists the repository downloads, action cache and Cargo dependencies.
-The host still supplies the compiler, platform SDKs and system libraries.
-After changing a system toolchain or system library in place, use
-`bazel clean` to invalidate native outputs.
+Anvix downloads checksum-pinned Ninja and Linux patchelf binaries, Meson
+and Jinja sources and conda-forge archives for NASM (x86 only), shaderc,
+glslang and SPIRV-Tools. Each native SDK is cached separately. After
+upgrading system libraries in place, run `anvix clean` before rebuilding.
 
-## Build with Anvix on Linux
-
-Anvix can build the player alongside Bazel on x86_64 or aarch64. Install the
-Linux host dependencies listed above, Bun and curl. Use an Anvix build with
-the built-in `anvix/package` module. Install `xz` for the portable archive and
-`dpkg-deb` for the Debian package.
-Check `anvix inspect --help` first. If mise selects an older release, put
-your locally built CLI first on PATH in the current shell. The CLI includes
-the TypeScript compiler.
-
-```sh
-export PATH="/path/to/anvix/target/release:$PATH"
-anvix inspect --help
-```
-
-Run the following commands from the player repository root:
+For individual build, test and packaging steps:
 
 ```sh
 anvix check                          # strict TypeScript and target checks
@@ -64,6 +48,9 @@ anvix daemon stop                    # optional, stops the workspace worker
 anvix run --debug :player -- "/path/to/video.mp4"
 anvix test --debug :check
 anvix run :cargo -- test --locked --workspace
+# macOS
+anvix package :archive --out-dir .anvix/dist
+# Linux
 anvix inspect :player --libs          # add --json for the full report
 anvix package :archive :deb --out-dir .anvix/dist
 (cd .anvix/dist && sha256sum -c *.sha256)
@@ -76,8 +63,7 @@ third_party/media. [rules/sdk.ts](rules/sdk.ts) runs under Bun after Anvix
 type-checks the build rules. It can reuse downloaded archives from the
 default Linux Bazel repository cache or a `PLICO_DOWNLOAD_CACHE` directory
 containing `<sha256>/file`. Missing files are fetched over HTTPS. All archives
-must pass the same SHA-256 check. No Bazel command or bazel-bin output is
-required.
+must pass the same SHA-256 check.
 
 Anvix stores SDKs in .anvix/cache and uses .anvix/cargo for Rust builds.
 Each SDK declares the files it publishes in BUILD.ts. A script change keeps
@@ -91,7 +77,7 @@ Keep the `rerun-if-changed` and `rerun-if-env-changed` declarations in
 profile or omit it for release. The `:cargo` launcher forwards arguments
 directly to Cargo with the SDK environment.
 
-The `:runtime` app in BUILD.ts declares which SDK supplies each private library.
+On Linux, the `:runtime` app in BUILD.ts declares which SDK supplies each private library.
 Anvix follows ELF imports recursively, rejects unclassified libraries and
 writes the dependency report to `libraries.json` in the package. The `:stage`
 target adds desktop assets and license notices. Both build systems run the same
@@ -100,23 +86,37 @@ relocation checks. Anvix packages that tree as a portable tar.xz or a Debian
 `anvix run :package` for the original archive-only shortcut. Update the
 version in BUILD.ts when bumping apps/player/Cargo.toml. A mismatch fails
 staging. The Debian package targets the build host's architecture.
-The existing Bazel archive stays in target/dist. Use Bazel for macOS or the Vulkan-disabled configuration.
+Use `anvix run :player-software -- FILE` on Linux to build FFmpeg without
+Vulkan decoding while keeping GPU rendering enabled.
+
+## Bazel reference build
+
+Anvix is the default for development, CI and packaging. To compare builds,
+install Bazelisk as `bazel` and run these commands from the same checkout.
+Both systems use the same archive pins in `MODULE.bazel` and the same native
+recipes in `third_party/media`. Bazel packages go to `target/dist`, separate
+from Anvix outputs in `.anvix/dist`.
+
+```sh
+bazel build //:media
+bazel run //:check
+bazel run //:player -- "/path/to/video.mp4"
+bazel run //:package
+```
+
+On Linux, compare `bazel run --define=vulkan=off //:player -- FILE` with
+`anvix run :player-software -- FILE` for software decoding.
 
 ## Workspace layout
 
 - `apps/player` holds the Rust binary, its C bridge and checked-in bindings.
-  Run just this package with `bazel run //apps/player:check`. The root `//:player` alias points to `//apps/player:player`
-  and `//:check` tests the whole Cargo workspace.
-- `third_party/media` owns native build flags. Source hashes live in
-  `MODULE.bazel`.
-- `tools/bazel` contains the native build rule and Cargo launcher.
+- `BUILD.ts` owns builds, tests and native packaging. Use `anvix run :test -- FILTER`
+  to run a subset of player tests.
+- `third_party/media` owns native build flags. Source hashes live in `MODULE.bazel`.
 - The root Cargo workspace owns Rust dependencies and incremental builds.
   `xtask` has its own lockfile for binding generation.
 
-`bazel build //:player` builds the launcher and libraries. Use
-`bazel run //:cargo -- build --locked --workspace`
-to compile the Rust executable without launching it. Cargo runs outside the
-Bazel action cache. Native builds use the host compiler and development
+Use `anvix build --debug :player` to compile without launching. Development
 binaries reference local library paths. Rebuild after moving the checkout.
 
 ### Source snapshot
@@ -124,7 +124,7 @@ binaries reference local library paths. Rebuild after moving the checkout.
 A source archive includes the exact Plico crates referenced by `Cargo.lock`
 under `framework/`, with their license files. The included Cargo configuration
 uses those sources even if the upstream Git revision is unavailable. Use the
-same Bazel commands as above. Registry dependencies and Bazel inputs
+same Anvix commands as above. Registry dependencies and native SDK inputs
 still need downloads or local caches.
 
 To produce an archive from a Git checkout that can resolve the pinned framework,
@@ -136,12 +136,12 @@ vendors all locked dependencies, but only the framework travels with the source.
 ### Linux test archive
 
 ```sh
-bazel run //:package
-tools/test-package.sh target/dist/plico-player-0.1.0-linux-x86_64.tar.xz
+mise run package
+bash tools/test-package.sh ".anvix/dist/plico-player-0.1.0-linux-$(uname -m).tar.xz"
 ```
 
-The first command builds the release executable and writes a tar.xz and
-SHA-256 file to `target/dist`. Extract the archive and run `bin/plico-player FILE`.
+The smoke test extracts the portable package and checks playback under Xvfb.
+To run it yourself, extract the archive and run `bin/plico-player FILE`.
 Keep the adjacent `lib/` directory intact. FFmpeg, libplacebo, libass and
 their private shader libraries load relative to the binary without a build environment.
 
@@ -189,12 +189,12 @@ Install the platform libraries and point the Vulkan loader at MoltenVK.
 ```sh
 brew install pkgconf zstd molten-vk vulkan-loader vulkan-headers freetype harfbuzz fribidi libunibreak
 export VK_ADD_DRIVER_FILES="$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json"
-bazel run //:check
-bazel run //:player -- "/path/to/video.mp4"
+anvix test --debug :check
+anvix run --debug :player -- "/path/to/video.mp4"
 ```
 
 For local H.264 and HEVC, the Mac player requests VideoToolbox through
-FFmpeg by default. The Bazel build checks that both accelerators are enabled.
+FFmpeg by default. The FFmpeg build checks that both accelerators are enabled.
 Press **I** to see whether the displayed frame actually used VideoToolbox.
 Unsupported formats use software decoding. The renderer maps the decoded
 CVPixelBuffer for reading and uploads its planes to libplacebo via MoltenVK.
@@ -213,9 +213,9 @@ has only been verified on Linux x86-64.
 
 ### Local macOS application bundle
 
-On the Mac used for development, run `bazel run //:package` for a release
-build or `bazel run //:package -- --debug` for a faster smoke test.
-Unzip the archive in `target/dist` and move **Plico Player.app** to Applications.
+On the Mac used for development, run `mise run package` for a release
+build or `anvix package --debug :archive --out-dir .anvix/dist` for a faster smoke test.
+Unzip the archive in `.anvix/dist` and move **Plico Player.app** to Applications.
 The package includes the media libraries and MoltenVK driver with a bundle-local
 Vulkan manifest. It uses an ad-hoc signature for local testing. Public distribution
 still needs a license review of bundled Homebrew dependencies, Developer ID
@@ -1600,7 +1600,7 @@ this conversion.
 The CPAL test plays sound and needs at least four seconds of audio.
 
 ```sh
-PLICO_TEST_AUDIO=/path/to/audio.wav bazel run //:check -- cpal_ -- --ignored --test-threads=1
+PLICO_TEST_AUDIO=/path/to/audio.wav anvix run :test -- cpal_ -- --ignored --test-threads=1
 ```
 
 ## Updating the FFmpeg, libplacebo and libass bindings
@@ -1617,8 +1617,8 @@ x86-64 with the matching development headers. Review and commit the diff
 after running the hardware test above.
 
 ```sh
-bazel run //:cargo -- xtask bindings
-bazel run //:check
+anvix run :cargo -- xtask bindings
+anvix test --debug :check
 ```
 
 ## Plico development revisions
@@ -1632,11 +1632,11 @@ plico_checkout="$(cd ../plico && pwd)"
 env CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_COUNT=1 \
   GIT_CONFIG_KEY_0="url.file://$plico_checkout/.insteadOf" \
   GIT_CONFIG_VALUE_0=https://github.com/SunDoge/plico.git \
-  bazel run //:player -- "/path/to/video.mp4"
+  anvix run --debug :player -- "/path/to/video.mp4"
 ```
 
 ## License
 
 Plico Player is licensed under GPL-3.0-or-later. Plico and the native
-libraries retain their own licenses. Bazel downloads upstream sources and builds
+libraries retain their own licenses. Anvix downloads upstream sources and builds
 shared libraries locally.

@@ -25,4 +25,4 @@ ffmpeg -loglevel error -f lavfi -i color=red:s=640x360:r=24:d=12 \
     -disposition:v:0 default -c:v libx264 -preset ultrafast -g 24 -c:v:2 ffv1 \
     -c:a pcm_s16le "$PLICO_TEST_ANGLES"
 printf '1\n00:00:00,000 --> 00:00:11,000\nAll cameras\n' >"$work/angles.srt"
-bazel run //:check -- video_angle -- --ignored --nocapture
+anvix run :test -- video_angle -- --ignored --nocapture

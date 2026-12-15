@@ -88,13 +88,9 @@ pub(super) fn queue_rows(
                 .and_then(|id| ui.rect_of(id))
                 .map_or(HEIGHT, |r| r.height() as f32);
             let prior = state.pressed;
-            let options = VariableVirtualListOptions {
-                reveal,
-                scroll_by: if reorder { state.scroll_delta(ui) } else { 0. },
-                // Keep pointer capture alive even after the source leaves overscan.
-                keep_row: state.pressed.take(),
-                ..Default::default()
-            };
+            let scroll_by = if reorder { state.scroll_delta(ui) } else { 0. };
+            // Keep pointer capture alive even after the source leaves overscan.
+            let keep_row = state.pressed.take();
             state.first = None;
             state.last = None;
             let (viewport, _) = column()
@@ -103,14 +99,13 @@ pub(super) fn queue_rows(
                 .grow(1.)
                 .clip(true)
                 .show_id(ui, |ui| {
-                    variable_virtual_list_with_options(
-                        ui,
-                        count,
-                        HEIGHT,
-                        height,
-                        |i| i,
-                        options,
-                        |ui, index| {
+                    each(0..count)
+                        .estimated_item_height(HEIGHT)
+                        .height(height)
+                        .reveal(reveal)
+                        .scroll_by(scroll_by)
+                        .keep_row(keep_row)
+                        .show(ui, |ui, index| {
                             let (id, pressed) = render(ui, index);
                             if pressed {
                                 state.pressed = Some(index);
@@ -124,8 +119,7 @@ pub(super) fn queue_rows(
                             if reorder && let Some(action) = insertion(ui, id, index, count) {
                                 edit = Some(action);
                             }
-                        },
-                    );
+                        });
                 });
             if state.pressed != prior {
                 state.origin = ui.pointer_position();

@@ -3,7 +3,7 @@
 set -euo pipefail
 if [[ ${1:-} != --session ]]; then
     if [[ -z ${PLICO_TEST_PLAYER:-} ]]; then
-        bazel run //:cargo -- build --locked -p plico-player
+        anvix run :cargo -- build --locked -p plico-player
     fi
     exec timeout 45 xvfb-run -a dbus-run-session --config-file="$PWD/tools/test-session.conf" -- bash "$0" --session
 fi
@@ -22,7 +22,7 @@ ffmpeg -loglevel error -f lavfi -i testsrc2=s=320x180:r=24:d=30 \
     -an -c:v libx264 -preset ultrafast "$work/first.mp4"
 ffmpeg -loglevel error -i "$work/first.mp4" -c copy -metadata title="Second clip" \
     -metadata artist="Plico" -metadata album="Examples" "$work/second.mp4"
-"${PLICO_TEST_PLAYER:-${CARGO_TARGET_DIR:-target}/debug/plico-player}" "$work/first.mp4" "$work/second.mp4" &
+"${PLICO_TEST_PLAYER:-.anvix/cargo/debug/plico-player}" "$work/first.mp4" "$work/second.mp4" &
 pid=$!
 name=org.mpris.MediaPlayer2.plico_player.instance$pid
 path=/org/mpris/MediaPlayer2
@@ -292,7 +292,7 @@ echo "MPRIS playback controls passed"
 if [[ ${PLICO_TEST_ARTWORK:-} == 1 ]]; then
     ffmpeg -loglevel error -f lavfi -i anullsrc=d=30 -f lavfi -i testsrc2=s=300x240:r=1:d=1 \
         -map 0:a -map 1:v -c:a libmp3lame -c:v mjpeg -disposition:v attached_pic "$work/song.mp3"
-    "${PLICO_TEST_PLAYER:-${CARGO_TARGET_DIR:-target}/debug/plico-player}" "$work/song.mp3" "$work/first.mp4" &
+    "${PLICO_TEST_PLAYER:-.anvix/cargo/debug/plico-player}" "$work/song.mp3" "$work/first.mp4" &
     pid=$!
     name=org.mpris.MediaPlayer2.plico_player.instance$pid
     expect Metadata mpris:artUrl
@@ -326,7 +326,7 @@ fi
 if [[ ${PLICO_TEST_REBIND:-} == 1 ]]; then
     # Two separate processes share only this test's isolated preferences.
     for pass in record restart; do
-        "${PLICO_TEST_PLAYER:-${CARGO_TARGET_DIR:-target}/debug/plico-player}" "$work/first.mp4" &
+        "${PLICO_TEST_PLAYER:-.anvix/cargo/debug/plico-player}" "$work/first.mp4" &
         pid=$!
         name=org.mpris.MediaPlayer2.plico_player.instance$pid
         expect PlaybackStatus Playing

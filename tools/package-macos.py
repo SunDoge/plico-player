@@ -1,4 +1,4 @@
-"""Build a local, relocatable, ad-hoc signed Plico Player.app with Bazel."""
+"""Build a local, relocatable, ad-hoc signed Plico Player.app."""
 
 import json
 import os
@@ -148,15 +148,23 @@ def main():
     if sys.platform != "darwin":
         raise SystemExit("Build the macOS application on a Mac")
     archives = sys.argv[1:]
-    debug = archives[-1:] == ["--debug"]
-    if debug:
-        archives.pop()
-    binary = build(release=not debug)
+    version = tomllib.loads(Path("apps/player/Cargo.toml").read_text())["package"]["version"]
+    marker = None
+    if archives[:1] == ["--stage"]:
+        _, path, expected, executable, *archives = archives
+        if version != expected:
+            raise SystemExit("Update the package version in BUILD.ts")
+        marker = Path(path)
+        binary = Path(executable).resolve()
+    else:
+        debug = archives[-1:] == ["--debug"]
+        if debug:
+            archives.pop()
+        binary = build(release=not debug)
     sdk = {p.parent.name: p for p in map(Path, os.environ["PLAYER_LIB_DIR"].split(":"))}
     brew = Path(output("brew", "--prefix"))
     manifest = Path(output("brew", "--prefix", "molten-vk")) / "etc/vulkan/icd.d/MoltenVK_icd.json"
-    version = tomllib.loads(Path("apps/player/Cargo.toml").read_text())["package"]["version"]
-    dist = Path("target/dist").resolve()
+    dist = marker.parent if marker else Path("target/dist").resolve()
     dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dist) as tmp:
         app = Path(tmp) / (NAME + ".app")
@@ -174,6 +182,10 @@ def main():
         run("codesign", "--verify", "--deep", "--strict", app)
         # Exercise dyld without the SDK, Homebrew or any Vulkan overrides.
         output(exe, "--help", env={"PATH": "/usr/bin:/bin", "HOME": tmp})
+        if marker:
+            app.rename(dist / app.name)
+            marker.touch()
+            return
         archive = Path(tmp) / f"plico-player-{version}-macos-{platform.machine()}.zip"
         run("ditto", "-c", "-k", "--keepParent", app, archive)
         print(archive.replace(dist / archive.name))

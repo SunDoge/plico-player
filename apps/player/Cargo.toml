@@ -29,11 +29,11 @@ png = "0.18"
 peniko = "0.6"
 tempfile = "3"
 tiny-skia = "0.12"
-plico = { git = "https://github.com/SunDoge/plico.git", rev = "0d0edcdac42b3d81d8b8c19edb9f4be6d8aaefe4" }
-plico-desktop = { git = "https://github.com/SunDoge/plico.git", rev = "0d0edcdac42b3d81d8b8c19edb9f4be6d8aaefe4" }
-plico-platform = { features = ["preferences"], git = "https://github.com/SunDoge/plico.git", rev = "0d0edcdac42b3d81d8b8c19edb9f4be6d8aaefe4" }
-plico-renderer = { git = "https://github.com/SunDoge/plico.git", rev = "0d0edcdac42b3d81d8b8c19edb9f4be6d8aaefe4" }
-plico-tree = { git = "https://github.com/SunDoge/plico.git", rev = "0d0edcdac42b3d81d8b8c19edb9f4be6d8aaefe4" }
+plico = { git = "https://github.com/SunDoge/plico.git", rev = "c6048d936865f6c200aebe0cc4cba48d45c226e8" }
+plico-desktop = { git = "https://github.com/SunDoge/plico.git", rev = "c6048d936865f6c200aebe0cc4cba48d45c226e8" }
+plico-platform = { features = ["preferences"], git = "https://github.com/SunDoge/plico.git", rev = "c6048d936865f6c200aebe0cc4cba48d45c226e8" }
+plico-renderer = { git = "https://github.com/SunDoge/plico.git", rev = "c6048d936865f6c200aebe0cc4cba48d45c226e8" }
+plico-tree = { git = "https://github.com/SunDoge/plico.git", rev = "c6048d936865f6c200aebe0cc4cba48d45c226e8" }
 snafu = "0.9.2"
 usage-rs = "7.0.0"
 url = "2.5.8"
@@ -41,7 +41,7 @@ url = "2.5.8"
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = "0.38"
 zbus = { version = "5", features = ["blocking-api"] }
-plico-wgpu = { git = "https://github.com/SunDoge/plico.git", rev = "0d0edcdac42b3d81d8b8c19edb9f4be6d8aaefe4" }
+plico-wgpu = { git = "https://github.com/SunDoge/plico.git", rev = "c6048d936865f6c200aebe0cc4cba48d45c226e8" }
 pollster = "1"
 wgpu = "=31.0.1"
 

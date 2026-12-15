@@ -23,4 +23,4 @@ ffmpeg -loglevel error -f lavfi -i testsrc2=s=320x240:r=30000/1001 \
 if [[ -n "${PLICO_TEST_GPU:-}" ]]; then
     ffmpeg -loglevel error -i "$work/progressive.mkv" -c:v libx264 -crf 12 "$work/unmarked.mp4"
 fi
-bazel run //:check -- deinterlace_fields -- --ignored --nocapture --test-threads=1
+anvix run :test -- deinterlace_fields -- --ignored --nocapture --test-threads=1

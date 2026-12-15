@@ -72,13 +72,11 @@ pub(super) fn font_picker(ui: &mut Ui<'_>, label: &str, font: &mut Family, width
                     let (cursor, moved) = search::navigate(state.cursor, count, input.navigation());
                     state.cursor = cursor;
                     let reveal = (initial || input.changed() || moved).then_some(cursor);
-                    virtual_list(
-                        ui,
-                        count,
-                        34.,
-                        34. * count.min(7) as f32,
-                        reveal,
-                        |ui, i| {
+                    each(0..count)
+                        .item_height(34.)
+                        .height(34. * count.min(7) as f32)
+                        .reveal(reveal)
+                        .show(ui, |ui, i| {
                             let family = state.matches[i];
                             let mut item = button(name(family))
                                 .key(family.name())
@@ -96,8 +94,7 @@ pub(super) fn font_picker(ui: &mut Ui<'_>, label: &str, font: &mut Family, width
                                 *font = family;
                                 close = true;
                             }
-                        },
-                    );
+                        });
                     if input.submitted() {
                         *font = state.matches[cursor];
                         close = true;

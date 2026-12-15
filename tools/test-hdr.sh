@@ -17,4 +17,4 @@ for transfer in smpte2084 arib-std-b67 bt709; do
         -colorspace "$matrix" -color_trc "$transfer" -color_primaries "$primaries" \
         -color_range tv "$work/$transfer.mp4"
 done
-bazel run //:check -- hdr_ramps -- --ignored --nocapture
+anvix run :test -- hdr_ramps -- --ignored --nocapture

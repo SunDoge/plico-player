@@ -205,7 +205,7 @@ impl Transcript {
                     (moved || input.changed()).then_some(current)
                 },
             );
-            virtual_list_fill(ui, index.matches.len(), 58., reveal, |ui, row_index| {
+            each(0..index.matches.len()).item_height(58.).standalone().reveal(reveal).show(ui, |ui, row_index| {
                 let cue_index = index.matches[row_index];
                 let cue = &index.cues[cue_index];
                 let position = start(row_index);

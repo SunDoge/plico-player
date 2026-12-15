@@ -12,5 +12,5 @@ for pattern in test lines detail; do
     export PLICO_TEST_VIDEO="$work/$pattern.mp4"
     ffmpeg -v error -f lavfi -i "$source" -frames:v 4 \
         -c:v libx264 -preset fast -pix_fmt yuv420p "$PLICO_TEST_VIDEO"
-    bazel run //:check -- --release compare_anime4k_wgsl -- --ignored --nocapture
+    anvix run :test -- --release compare_anime4k_wgsl -- --ignored --nocapture
 done

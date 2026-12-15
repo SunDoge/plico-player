@@ -3,8 +3,8 @@
 set -euo pipefail
 if [[ ${1:-} != --session ]]; then
     if [[ -z ${PLICO_TEST_PLAYER:-} ]]; then
-        bazel run //:cargo -- build --locked -p plico-player
-        PLICO_TEST_FILE_MANAGER=1 dbus-run-session --config-file="$PWD/tools/test-session.conf" -- bazel run //:check -- private_file_manager_reveals -- --ignored
+        anvix run :cargo -- build --locked -p plico-player
+        PLICO_TEST_FILE_MANAGER=1 dbus-run-session --config-file="$PWD/tools/test-session.conf" -- anvix run :test -- private_file_manager_reveals -- --ignored
     fi
     exec timeout 65 xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash "$0" --session
 fi
@@ -26,7 +26,7 @@ ffmpeg -loglevel error -f lavfi -i testsrc2=s=800x450:r=24:d=15 \
 ffmpeg -loglevel error -f lavfi -i testsrc2=s=720x576:r=24:d=15 -vf setsar=16/15 \
     -an -c:v libx264 -preset ultrafast "$work/pal.mp4"
 start_player() {
-    "${PLICO_TEST_PLAYER:-${CARGO_TARGET_DIR:-target}/debug/plico-player}" "$work/video.mp4" "$work/pal.mp4" &
+    "${PLICO_TEST_PLAYER:-.anvix/cargo/debug/plico-player}" "$work/video.mp4" "$work/pal.mp4" &
     pid=$!
     main=$(timeout 8 xdotool search --sync --onlyvisible --pid "$pid" | head -1)
     xdotool windowactivate --sync "$main"

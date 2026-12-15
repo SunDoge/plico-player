@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify the extracted archive without the checkout, Cargo cache or Bazel tree.
+# Verify the extracted archive without the checkout, Cargo cache or Anvix SDK.
 set -euo pipefail
 if [[ ${1:-} != --session ]]; then
     archive=$(realpath "${1:?Usage: tools/test-package.sh ARCHIVE [SCREENSHOT]}")

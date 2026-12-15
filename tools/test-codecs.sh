@@ -7,7 +7,7 @@ export PLICO_TEST_APP_DATA_ROOT="$work/history"
 unset PLICO_TEST_PORTRAIT
 
 run_case() {
-    bazel run //:check -- "$1" -- --ignored --nocapture
+    anvix run :test -- "$1" -- --ignored --nocapture
 }
 
 for codec in hevc av1; do

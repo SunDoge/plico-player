@@ -1,0 +1,16 @@
+[tools]
+bun = "1.4.5"
+"github:SunDoge/anvix" = "0.2.2"
+
+[tasks.package]
+description = "Package the native player with Anvix"
+run = """
+anvix check
+case "$(uname -s)" in
+  Darwin) anvix package :archive --out-dir .anvix/dist
+          cd .anvix/dist && shasum -a 256 -c *.zip.sha256 ;;
+  Linux)  anvix package :archive :deb --out-dir .anvix/dist
+          cd .anvix/dist && sha256sum -c *.tar.xz.sha256 *.deb.sha256 ;;
+  *) echo "Unsupported player platform" >&2; exit 1 ;;
+esac
+"""

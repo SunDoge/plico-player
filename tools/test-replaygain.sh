@@ -13,4 +13,4 @@ ffmpeg -loglevel error -i "$work/plain.flac" -map 0:a -map 0:a -c copy \
     -metadata:s:a:0 REPLAYGAIN_TRACK_PEAK="0.8" \
     -metadata:s:a:1 REPLAYGAIN_TRACK_GAIN="-6.02 dB" "$work/dual.mka"
 ffmpeg -loglevel error -f lavfi -i "aevalsrc=0.8*cos(40*PI*t)|-0.2*cos(40*PI*t):s=48000:d=1" -c:a flac "$work/peak.flac"
-bazel run //:check -- replaygain_pcm -- --ignored --nocapture
+anvix run :test -- replaygain_pcm -- --ignored --nocapture

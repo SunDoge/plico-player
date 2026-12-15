@@ -248,75 +248,78 @@ impl Bookmarks {
                     .show(ui);
                 return;
             };
-            virtual_list_fill(ui, self.rows.len(), 58., None, |ui, i| {
-                let mark @ Mark(ms, end) = self.rows[i];
-                let position = Duration::from_millis(ms);
-                let stamp = mark.stamp();
-                let label = &marks[&mark];
-                row()
-                    .key(mark)
-                    .size_full()
-                    .padding_x(sidebar::FOCUS_SPACE)
-                    .gap(4.)
-                    .align(Align::Center)
-                    .show(ui, |ui| {
-                        if button_base(stamp.as_str())
-                            .ghost()
-                            .width(0.)
-                            .min_width(0.)
-                            .grow(1.)
-                            .height(50.)
-                            .padding_x(6.)
-                            .disabled(
-                                !jump::available(state)
-                                    || state.duration.is_none_or(|d| {
-                                        Duration::from_millis(end.unwrap_or(ms)) > d
-                                    }),
-                            )
-                            .show_children(ui, |ui| {
-                                column().size_full().justify(Justify::Center).gap(2.).show(
-                                    ui,
-                                    |ui| {
-                                        text(&stamp)
-                                            .weight(600)
-                                            .font_size(if end.is_some() { 12. } else { 14. })
-                                            .ellipsis(true)
-                                            .show(ui);
-                                        if !label.is_empty() {
-                                            text(label)
+            each(0..self.rows.len())
+                .item_height(58.)
+                .standalone()
+                .show(ui, |ui, i| {
+                    let mark @ Mark(ms, end) = self.rows[i];
+                    let position = Duration::from_millis(ms);
+                    let stamp = mark.stamp();
+                    let label = &marks[&mark];
+                    row()
+                        .key(mark)
+                        .size_full()
+                        .padding_x(sidebar::FOCUS_SPACE)
+                        .gap(4.)
+                        .align(Align::Center)
+                        .show(ui, |ui| {
+                            if button_base(stamp.as_str())
+                                .ghost()
+                                .width(0.)
+                                .min_width(0.)
+                                .grow(1.)
+                                .height(50.)
+                                .padding_x(6.)
+                                .disabled(
+                                    !jump::available(state)
+                                        || state.duration.is_none_or(|d| {
+                                            Duration::from_millis(end.unwrap_or(ms)) > d
+                                        }),
+                                )
+                                .show_children(ui, |ui| {
+                                    column().size_full().justify(Justify::Center).gap(2.).show(
+                                        ui,
+                                        |ui| {
+                                            text(&stamp)
+                                                .weight(600)
+                                                .font_size(if end.is_some() { 12. } else { 14. })
                                                 .ellipsis(true)
-                                                .font_size(12.)
-                                                .color(Color::Muted)
                                                 .show(ui);
-                                        }
+                                            if !label.is_empty() {
+                                                text(label)
+                                                    .ellipsis(true)
+                                                    .font_size(12.)
+                                                    .color(Color::Muted)
+                                                    .show(ui);
+                                            }
+                                        },
+                                    );
+                                })
+                                .clicked()
+                            {
+                                action = Some(match end {
+                                    Some(b) => Action::Tool(VideoTool::LoopRange(
+                                        position,
+                                        Duration::from_millis(b),
+                                    )),
+                                    None => Action::Seek {
+                                        position,
+                                        now: ui.now(),
                                     },
-                                );
-                            })
-                            .clicked()
-                        {
-                            action = Some(match end {
-                                Some(b) => Action::Tool(VideoTool::LoopRange(
-                                    position,
-                                    Duration::from_millis(b),
-                                )),
-                                None => Action::Seek {
-                                    position,
-                                    now: ui.now(),
-                                },
-                            });
-                        }
-                        if button("Edit").ghost().show(ui).clicked() {
-                            self.editing = Some((mark, label.clone(), true));
-                            ui.request_rebuild();
-                        }
-                        if controls::icon_button("Remove bookmark", &crate::icons::X)
-                            .show(ui)
-                            .clicked()
-                        {
-                            change = Some((mark, None));
-                        }
-                    });
-            });
+                                });
+                            }
+                            if button("Edit").ghost().show(ui).clicked() {
+                                self.editing = Some((mark, label.clone(), true));
+                                ui.request_rebuild();
+                            }
+                            if controls::icon_button("Remove bookmark", &crate::icons::X)
+                                .show(ui)
+                                .clicked()
+                            {
+                                change = Some((mark, None));
+                            }
+                        });
+                });
         });
         if let Some((mark, label)) = change {
             self.save(mark, label);
