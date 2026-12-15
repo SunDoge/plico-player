@@ -44,13 +44,13 @@ Anvix can build the player alongside Bazel on x86_64 or aarch64. Install the
 Linux host dependencies listed above, Bun and curl. Use an Anvix build with
 the built-in `anvix/package` module. Install `xz` for the portable archive and
 `dpkg-deb` for the Debian package.
-Check `anvix package --help` first. If mise selects an older release, put
+Check `anvix inspect --help` first. If mise selects an older release, put
 your locally built CLI first on PATH in the current shell. The CLI includes
 the TypeScript compiler.
 
 ```sh
 export PATH="/path/to/anvix/target/release:$PATH"
-anvix package --help
+anvix inspect --help
 ```
 
 Run the following commands from the player repository root:
@@ -64,6 +64,7 @@ anvix daemon stop                    # optional, stops the workspace worker
 anvix run --debug :player -- "/path/to/video.mp4"
 anvix test --debug :check
 anvix run :cargo -- test --locked --workspace
+anvix inspect :player --libs          # add --json for the full report
 anvix package :archive :deb --out-dir .anvix/dist
 (cd .anvix/dist && sha256sum -c *.sha256)
 bash tools/test-package.sh .anvix/dist/*.tar.xz
@@ -82,12 +83,18 @@ Anvix stores SDKs in .anvix/cache and uses .anvix/cargo for Rust builds.
 Each SDK declares the files it publishes in BUILD.ts. A script change keeps
 the same SDK path when the published files and permissions stay identical.
 Enabling this for the first time can cause a one-time rebuild.
+`:player` opts into Anvix's `freshness: "depInfo"` for native Cargo builds.
+Keep the `rerun-if-changed` and `rerun-if-env-changed` declarations in
+`apps/player/build.rs` complete when adding native inputs. Run
+`anvix build --no-daemon :player` to force a Cargo freshness check.
 `:player` builds the actual executable. Use `--debug` for the Cargo dev
 profile or omit it for release. The `:cargo` launcher forwards arguments
 directly to Cargo with the SDK environment.
 
-The `:stage` target consumes the built player and prepares the private media
-libraries, runtime paths and notices once. Both build systems run the same
+The `:runtime` app in BUILD.ts declares which SDK supplies each private library.
+Anvix follows ELF imports recursively, rejects unclassified libraries and
+writes the dependency report to `libraries.json` in the package. The `:stage`
+target adds desktop assets and license notices. Both build systems run the same
 relocation checks. Anvix packages that tree as a portable tar.xz or a Debian
 13 package under `/opt/plico-player` with an Open With entry. Use
 `anvix run :package` for the original archive-only shortcut. Update the

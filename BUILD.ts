@@ -1,4 +1,4 @@
-import { archive, deb } from "anvix/package";
+import { app, archive, deb } from "anvix/package";
 
 // Anvix and Bazel share the verified archives and native recipes, not outputs.
 if (__target || __host.os !== "linux" || !["x86_64", "aarch64"].includes(__host.arch)) {
@@ -58,15 +58,48 @@ const manifest = genRule({
   args:[helper,"manifest","media","{out}",...libraries], out:"media.json",
 });
 const deps = [...libraries,manifest];
-const player = cargoBinary({name:"player",package:"plico-player",locked:true,deps,env});
+// build.rs declares the C sources, headers and shaders via rerun-if-changed.
+// SDK revisions enter the action through deps and the expanded library paths.
+const player = cargoBinary({
+  name: "player", package: "plico-player", locked: true, deps, env, freshness: "depInfo",
+});
 cargoTest({name:"check",package:"plico-player",locked:true,deps,env});
 commandRun({name:"cargo",tool:"cargo",deps,env,args:[]});
 
-// Reuse the platform packaging and runtime dependency checks verbatim.
+// Pin the host tool that rewrites ELF search paths.
 const patchelf = genRule({
   name:"sdk.patchelf", tool:"tar",
   args:["xf",fetchPin(intel ? "patchelf_x86" : "patchelf_arm"),"-C","{dir}","./bin/patchelf"],
   out:"bin/patchelf",
+});
+const runtime = app({
+  name: "runtime", binary: player, executable: "plico-player",
+  linux: {
+    patchelf,
+    libraries: {
+      strict: true,
+      bundle: {
+        ffmpeg: { sdk: ffmpeg, required: true, patterns: [
+          "libavcodec.so.*", "libavfilter.so.*", "libavformat.so.*", "libavutil.so.*",
+          "libswresample.so.*", "libswscale.so.*",
+        ] },
+        placebo: { sdk: placebo, required: true, patterns: ["libplacebo.so.*"] },
+        ass: { sdk: ass, required: true, patterns: ["libass.so.*"] },
+        shaderc: { sdk: shaderc, required: true, patterns: [
+          "libshaderc.so.*", "libglslang.so.*", "libSPIRV-Tools.so", "libSPIRV-Tools-opt.so",
+        ] },
+      },
+      exclude: ["ld-linux-*.so.*", "libc.so.*", "libvulkan.so.*", "libasound.so.*"],
+      system: [
+        "libcairo.so.*", "libcrypto.so.*", "libfontconfig.so.*", "libfreetype.so.*",
+        "libfribidi.so.*", "libgcc_s.so.*", "libglib-2.0.so.*", "libgobject-2.0.so.*",
+        "libharfbuzz.so.*", "liblcms2.so.*", "libm.so.*", "libpango-1.0.so.*",
+        "libpangocairo-1.0.so.*", "libpangoft2-1.0.so.*", "libpthread.so.*", "librt.so.*",
+        "libssl.so.*", "libstdc++.so.*", "libunibreak.so.*", "libunwind.so.*", "libz.so.*",
+        "libatomic.so.*", "libdl.so.*", "libX11.so.*",
+      ],
+    },
+  },
 });
 // Share the relocated tree between the portable archive and the Debian package.
 const version = "0.1.0";
@@ -82,7 +115,7 @@ const tree = genRule({
     "apps/player/shaders/anime4k/LICENSE", "LICENSE", "README.md", "MODULE.bazel", "Cargo.lock",
   ],
   args: [
-    "tools/package-linux.py", "--stage", "{out}", version, player, patchelf,
+    "tools/package-linux.py", "--stage", "{out}", version, runtime,
     assSrc, ffmpegSrc, dav1dSrc, placeboSrc, vulkan, float,
   ],
   out: "stage/.ready",

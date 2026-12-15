@@ -1,6 +1,7 @@
 """Build and verify a relocatable Linux player via Bazel or Anvix."""
 
 import hashlib
+import json
 import os
 import platform
 import shutil
@@ -99,6 +100,10 @@ def verify(exe, bundled):
 def prepare(binary, root, patchelf, archives):
     sdk = {p.parent.name: p for p in map(Path, os.environ["PLAYER_LIB_DIR"].split(":"))}
     exe, bundled = stage(binary, root, sdk, patchelf)
+    return finish(exe, root, bundled, archives, sdk)
+
+
+def finish(exe, root, bundled, archives, sdk):
     for asset in ("desktop.py", "plico-player.svg"):
         shutil.copyfile(Path("apps/player/linux") / asset, root / asset)
     verify(exe, bundled)
@@ -111,10 +116,20 @@ def main():
         raise SystemExit("The portable archive currently targets native Linux builds")
     manifest = tomllib.loads(Path("apps/player/Cargo.toml").read_text())
     if sys.argv[1:2] == ["--stage"]:
-        _, _, marker, version, binary, patchelf, *archives = sys.argv
+        _, _, marker, version, runtime, *archives = sys.argv
         if manifest["package"]["version"] != version:
             raise SystemExit("Update the package version in BUILD.ts")
-        prepare(Path(binary), Path(marker).parent, patchelf, archives)
+        root = Path(marker).parent
+        shutil.copytree(
+            Path(runtime).parent, root, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".ready")
+        )
+        report = json.loads((root / "libraries.json").read_text())
+        bundled = {
+            lib["name"]: lib["name"].partition(".so")[0]
+            for lib in report["libraries"] if lib["kind"] == "bundled"
+        }
+        sdk = {p.parent.name: p for p in map(Path, os.environ["PLAYER_LIB_DIR"].split(":"))}
+        finish(root / report["binary"], root, bundled, archives, sdk)
         Path(marker).touch()
         return
     binary = build()
